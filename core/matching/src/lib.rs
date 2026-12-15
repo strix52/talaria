@@ -372,6 +372,50 @@ mod tests {
         }
     }
 
+    /// The scorers without the prefilter, as they ran before it.
+    fn unfiltered(query: &PreparedQuery<'_>, title: &str) -> Option<i64> {
+        let q = query.raw();
+        if title == q {
+            Some(2_000)
+        } else if title.starts_with(q) {
+            Some(1_500 - (title.len() as i64 - q.len() as i64).max(0))
+        } else if query.len() > MAX_DP_QUERY_LEN {
+            greedy_subsequence_score(query, title)
+        } else {
+            fuzzy_score_dp_prepared(query, title)
+        }
+    }
+
+    #[test]
+    fn the_prefilter_changes_no_score_on_random_titles() {
+        // A small alphabet with one- to three-byte characters, so queries
+        // and titles share bytes often and multi-byte cases come up.
+        const ALPHABET: [char; 9] = ['a', 'b', 'c', 'e', ' ', '.', 'é', 'è', '日'];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let mut word = |max_len: usize| {
+            let len = next(max_len + 1);
+            (0..len)
+                .map(|_| ALPHABET[next(ALPHABET.len())])
+                .collect::<String>()
+        };
+        for _ in 0..50_000 {
+            let query = word(5);
+            let title = word(12);
+            let prepared = prepare_query(&query);
+            assert_eq!(
+                fuzzy_score_prepared(&prepared, &title),
+                unfiltered(&prepared, &title),
+                "{query:?} in {title:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_prefilter_keeps_long_queries_on_the_greedy_path() {
         let title = "a".repeat(80) + "b";
