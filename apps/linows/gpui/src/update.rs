@@ -1,8 +1,8 @@
 //! Version and update status, the macOS `AppUpdateStatusView`: shown at the
 //! foot of Settings > Advanced as About and under the help screen's title,
 //! one state for both. The check runs in the backend off the UI thread;
-//! Windows installer builds get an Update button, package installs are
-//! told where the command is.
+//! installer builds get an Update button, Scoop installs are given the
+//! command to run.
 
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, Stateful, div, px};

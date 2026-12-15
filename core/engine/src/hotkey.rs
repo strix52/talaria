@@ -189,8 +189,9 @@ impl Hotkey {
             } else if key.is_some() {
                 return Err("it names more than one key".to_string());
             } else {
-                key =
-                    Some(Key::parse(token).ok_or(format!("\"{token}\" is not a key Look knows"))?);
+                key = Some(
+                    Key::parse(token).ok_or(format!("\"{token}\" is not a key Talaria knows"))?,
+                );
             }
         }
         let key = key.ok_or("it names no key")?;

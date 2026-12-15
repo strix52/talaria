@@ -168,7 +168,7 @@ impl LauncherWindow for Shell {
     }
 }
 
-/// Dev control, standing in for a D-Bus call that carries text: `query <text>`
+/// Dev control over the summon socket: `query <text>`
 /// fills the field so a results screenshot needs no typing.
 fn serve_commands(tx: async_channel::Sender<Command>, summon: &str) -> std::io::Result<()> {
     let listener = host::bind(summon)?;

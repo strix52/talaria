@@ -107,9 +107,9 @@ impl Unavailable {
     /// Shown as-is, so both shells word it the same way.
     pub fn message(&self) -> String {
         match self {
-            Unavailable::NotDeclared { key } => format!("Set {key} in your Look config"),
+            Unavailable::NotDeclared { key } => format!("Set {key} in your Talaria config"),
             Unavailable::TerminalRequired { tool, key } => {
-                format!("{tool} runs in a terminal; set {key} in your Look config")
+                format!("{tool} runs in a terminal; set {key} in your Talaria config")
             }
             Unavailable::NotAnEditor { tool, key } => {
                 format!("{tool} is a terminal; set {key} to the editor it should run")

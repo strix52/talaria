@@ -85,7 +85,7 @@ pub const MODES: &[Mode] = &[
 /// follows the wallpaper) and want it applied immediately.
 pub const RELOAD_CONFIG_COMMAND: &str = "reload-config";
 const RELOAD_CONFIG_FLAG: &str = "--reload-config";
-const RELOAD_CONFIG_ABOUT: &str = "re-read the config in the running Look, no window";
+const RELOAD_CONFIG_ABOUT: &str = "re-read the config in the running Talaria, no window";
 const COMMANDS_HEADING: &str = "commands:";
 
 /// The single resolution point: an unmatched name is where a future fallback

@@ -55,7 +55,7 @@ impl Unready {
         let Self { key, value, .. } = self;
         match self.reason {
             Reason::MissingPath => format!("`{key}` points at {value}, which is not there"),
-            Reason::Unreadable => format!("`{key}` points at {value}, which Look may not read"),
+            Reason::Unreadable => format!("`{key}` points at {value}, which Talaria may not read"),
             Reason::MissingProgram => format!("`{key}` needs {value}, which is not installed"),
             Reason::ForeignHome => {
                 format!("`{key}` points at {value}, which is another machine's home folder")

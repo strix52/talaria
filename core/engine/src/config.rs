@@ -586,7 +586,7 @@ lazy_indexing_enabled=true\n\
 localized_app_names=false\n\
 skip_dir_names=node_modules,target,build,dist,old firefox data,vendor,out,coverage,tmp,cache,venv\n\
 \n\
-# How long the main query survives while Look is hidden, in seconds. 0 clears\n\
+# How long the main query survives while Talaria is hidden, in seconds. 0 clears\n\
 # it on every hide; a negative value keeps it indefinitely.\n\
 query_retention_seconds=5\n\
 \n\
@@ -625,7 +625,7 @@ alias_brow=Safari|Arc|Google Chrome|Chrome|Firefox|Brave|Microsoft Edge|Edge|Bra
 
 fn launcher_hotkey_config_section() -> String {
     format!(
-        "# Global shortcut that shows and hides Look: modifiers (win, ctrl, alt, shift) plus one key\n\
+        "# Global shortcut that shows and hides Talaria: modifiers (win, ctrl, alt, shift) plus one key\n\
 # (a letter, digit, space, enter, tab, esc, f1-f20, or a symbol like `), or none\n\
 # to bind `talaria --toggle` elsewhere. Examples: ctrl+space, alt+shift+space, f13.\n\
 {LAUNCHER_HOTKEY_CONFIG_KEY}={}\n\
