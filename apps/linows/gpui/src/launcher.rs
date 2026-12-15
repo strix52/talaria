@@ -80,7 +80,10 @@ enum Performed {
     Failed(String),
     Done,
 }
-const DEBOUNCE: Duration = Duration::from_millis(70);
+/// A search takes a few ms and a stale answer is dropped by version, so a
+/// longer wait only shows up as typing lag. Two keys that land together
+/// still share one search.
+const DEBOUNCE: Duration = Duration::from_millis(10);
 /// A row's picture, or the glyph that stands in for it.
 const EMPTY_STATE_H: f32 = 200.0;
 const EMPTY_STATE_ICON: f32 = 36.0;
