@@ -270,9 +270,10 @@ impl Launcher {
         }
         // The compositor answers whether it frosts only once a window is
         // attached, and the tint depends on it: resolve again, from the
-        // config already loaded, when the answer moved.
+        // config already loaded, when the answer moved. The Acrylic brush is
+        // toned to the tint the theme has now and follows it on later frames.
         let could_frost = blur::can_frost();
-        blur::attach_window(window);
+        blur::attach_window(window, theme::get().tint_rgb());
         if blur::can_frost() != could_frost {
             theme::install(Theme::from_config());
         }
@@ -2668,6 +2669,9 @@ fn blur_commit(frosted: bool) -> impl IntoElement {
 /// desktop shows sharp behind the tint.
 fn commit_blur_region(frosted: bool) {
     let frame = BLUR_FRAME.take();
+    if frosted {
+        blur::set_tint(theme::get().tint_rgb());
+    }
     blur::set_region(if frosted { frame } else { Vec::new() });
 }
 

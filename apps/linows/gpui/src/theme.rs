@@ -737,6 +737,16 @@ impl Theme {
         }
     }
 
+    /// The tint's colour without its alpha, the flood the Acrylic recipe
+    /// tones the backdrop toward.
+    pub fn tint_rgb(&self) -> [f32; 3] {
+        [
+            self.tint.color.red,
+            self.tint.color.green,
+            self.tint.color.blue,
+        ]
+    }
+
     /// Frost actually behind the window: granted by the compositor and
     /// wanted by the user.
     pub fn frosted(&self) -> bool {
@@ -968,7 +978,9 @@ fn contrast(a: Rgba, b: Rgba) -> f32 {
 /// selected row's title counts as text, its context line (drawn in the
 /// secondary tone there) as faint text, and the accent and the selection
 /// bar's `mark` as graphics. None when even a solid card falls short; the
-/// colours are then the user's.
+/// colours are then the user's. The Acrylic recipe only pulls the desktop's
+/// lightness toward the tint before the face goes on, so the bare desktop
+/// stays the worst case and the floor holds with or without it.
 fn glass_floor(
     tint: Rgba,
     control: Rgba,

@@ -1,6 +1,11 @@
 //! Frost on Windows: one sprite per card on a composition layer under gpui's
 //! own, painted with the host backdrop brush and clipped to the card's rounded
 //! shape. The DWM window backdrop cannot do this: it blurs the whole window.
+//! The brush carries the Acrylic recipe (see `acrylic.rs`) where Windows
+//! builds it, and the plain blur where it doesn't.
+
+#[path = "acrylic.rs"]
+mod acrylic;
 
 use std::cell::{OnceCell, RefCell};
 use std::ffi::c_void;
@@ -10,8 +15,8 @@ use gpui::{Bounds, Pixels, Window};
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionBackdropBrush, CompositionRoundedRectangleGeometry, Compositor, ContainerVisual,
-    SpriteVisual,
+    CompositionBackdropBrush, CompositionBrush, CompositionRoundedRectangleGeometry, Compositor,
+    ContainerVisual, SpriteVisual,
 };
 use windows::UI::ViewManagement::UISettings;
 use windows::Win32::Foundation::HWND;
@@ -91,7 +96,13 @@ struct Layer {
     /// Holds the layer on the window.
     _target: DesktopWindowTarget,
     root: ContainerVisual,
-    brush: CompositionBackdropBrush,
+    backdrop: CompositionBackdropBrush,
+    noise: Option<acrylic::Noise>,
+    /// What every card is painted with: the Acrylic recipe over the backdrop,
+    /// toned to `tint`, or the backdrop alone where the recipe failed.
+    brush: CompositionBrush,
+    tint: [f32; 3],
+    acrylic: bool,
     cards: Vec<Card>,
     /// What the cards show now, so a prepaint that moved nothing costs nothing.
     patches: Vec<Patch>,
@@ -129,7 +140,7 @@ impl Drop for Layer {
 impl Layer {
     /// `None` when gpui draws through a redirection bitmap
     /// (`GPUI_DISABLE_DIRECT_COMPOSITION`), which would cover the layer.
-    fn new(hwnd: HWND) -> Result<Option<Self>> {
+    fn new(hwnd: HWND, tint: [f32; 3]) -> Result<Option<Self>> {
         let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
         if ex_style & WS_EX_NOREDIRECTIONBITMAP.0 == 0 {
             return Ok(None);
@@ -138,12 +149,12 @@ impl Layer {
         host_backdrop(hwnd, true)?;
         // From here the layer's drop takes the attribute back off; a failure
         // before there is a layer has to do it by hand.
-        Self::build(hwnd).map(Some).inspect_err(|_| {
+        Self::build(hwnd, tint).map(Some).inspect_err(|_| {
             let _ = host_backdrop(hwnd, false);
         })
     }
 
-    fn build(hwnd: HWND) -> Result<Self> {
+    fn build(hwnd: HWND, tint: [f32; 3]) -> Result<Self> {
         QUEUE.with(|queue| {
             queue.get_or_init(|| {
                 let options = DispatcherQueueOptions {
@@ -163,13 +174,30 @@ impl Layer {
         };
         let root = compositor.CreateContainerVisual()?;
         target.SetRoot(&root)?;
-        let brush = compositor.CreateHostBackdropBrush()?;
+        let backdrop = compositor.CreateHostBackdropBrush()?;
+        // Without the tile the recipe still runs, grainless.
+        let noise = acrylic::Noise::new(&compositor)
+            .inspect_err(|err| eprintln!("frost: no noise tile: {err}"))
+            .ok();
+        let backdrop_brush: CompositionBrush = backdrop.cast()?;
+        let (brush, acrylic) =
+            match acrylic::brush(&compositor, &backdrop_brush, noise.as_ref(), tint) {
+                Ok(brush) => (brush, true),
+                Err(err) => {
+                    eprintln!("frost: plain blur, no Acrylic: {err}");
+                    (backdrop_brush, false)
+                }
+            };
         Ok(Self {
             hwnd,
             compositor,
             _target: target,
             root,
+            backdrop,
+            noise,
             brush,
+            tint,
+            acrylic,
             cards: Vec::new(),
             patches: Vec::new(),
             scale: 0.0,
@@ -182,6 +210,21 @@ impl Layer {
         visual.SetBrush(&self.brush)?;
         visual.SetClip(&self.compositor.CreateGeometricClipWithGeometry(&shape)?)?;
         Ok(Card { visual, shape })
+    }
+
+    /// Tones the recipe to a new tint: the theme changed. Kept as it was if
+    /// the new brush fails, since the theme was resolved for a working one.
+    fn retint(&mut self, tint: [f32; 3]) -> Result<()> {
+        if !self.acrylic || tint == self.tint {
+            return Ok(());
+        }
+        self.tint = tint;
+        let backdrop: CompositionBrush = self.backdrop.cast()?;
+        self.brush = acrylic::brush(&self.compositor, &backdrop, self.noise.as_ref(), tint)?;
+        for card in &self.cards {
+            card.visual.SetBrush(&self.brush)?;
+        }
+        Ok(())
     }
 
     fn set(&mut self, patches: Vec<Patch>) -> Result<()> {
@@ -213,11 +256,11 @@ impl Layer {
     }
 }
 
-/// Call on every open, from the main thread. The window is kept across
-/// hides, so the layer is built once and lives as long as the window does.
-/// The transparency switch is read again each time: the user or battery
-/// saver can flip it while Talaria is hidden.
-pub fn attach_window(window: &Window) {
+/// Call on every open, from the main thread, with the theme's tint. The
+/// window is kept across hides, so the layer is built once and lives as long
+/// as the window does. The transparency switch is read again each time: the
+/// user or battery saver can flip it while Talaria is hidden.
+pub fn attach_window(window: &Window, tint: [f32; 3]) {
     let Some(hwnd) = crate::host::hwnd(window) else {
         return;
     };
@@ -227,12 +270,23 @@ pub fn attach_window(window: &Window) {
         } else if !layer.as_ref().is_some_and(|layer| layer.hwnd == hwnd) {
             // The old target goes first: a window carries one per slot.
             *layer = None;
-            *layer = Layer::new(hwnd).unwrap_or_else(|err| {
+            *layer = Layer::new(hwnd, tint).unwrap_or_else(|err| {
                 eprintln!("frost: {err}");
                 None
             });
         }
         SUPPORTED.store(layer.is_some(), Ordering::Relaxed);
+    });
+}
+
+/// Follows the theme's tint, from the frame that commits the cards.
+pub fn set_tint(tint: [f32; 3]) {
+    LAYER.with_borrow_mut(|layer| {
+        if let Some(layer) = layer
+            && let Err(err) = layer.retint(tint)
+        {
+            eprintln!("frost: {err}");
+        }
     });
 }
 
