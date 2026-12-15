@@ -137,6 +137,10 @@ pub fn list_text() -> String {
     out
 }
 
+/// What the JSON listing's `platforms` said for every mode before the field
+/// left the code.
+const LIST_PLATFORMS: &str = "all";
+
 /// For tooling, so a picker or shell completion never hardcodes the list.
 pub fn list_json() -> String {
     let rows: Vec<serde_json::Value> = MODES
@@ -147,6 +151,9 @@ pub fn list_json() -> String {
                 "aliases": mode.aliases,
                 "prefix": mode.prefix,
                 "about": mode.about,
+                // Every mode runs on the one platform this build has, so the
+                // field is fixed; it stays so tools reading it keep working.
+                "platforms": LIST_PLATFORMS,
             })
         })
         .collect();
@@ -480,9 +487,8 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&list_json()).expect("should be valid JSON");
 
-        assert_eq!(
-            parsed.as_array().expect("should be an array").len(),
-            MODES.len()
-        );
+        let rows = parsed.as_array().expect("should be an array");
+        assert_eq!(rows.len(), MODES.len());
+        assert!(rows.iter().all(|row| row["platforms"] == LIST_PLATFORMS));
     }
 }
