@@ -4,8 +4,9 @@ use crate::platform::paths::{
     PathPolicy, candidate_id_path_component, compile_ignore_glob, path_is_same_or_child,
 };
 use globset::{GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
 use look_indexing::{Candidate, CandidateKind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::UNIX_EPOCH;
 
@@ -23,6 +24,7 @@ fn modified_unix_s(metadata: Option<&std::fs::Metadata>) -> Option<i64> {
 }
 
 const FOLDER_BUDGET_FACTOR: usize = 4;
+const MAX_WALK_THREADS: usize = 4;
 
 /// Kind and mtime for one walked entry. On Windows the walker already holds
 /// these from the directory listing, so asking it costs no extra call per
@@ -46,21 +48,63 @@ pub fn discover_local_files_and_folders(config: &RuntimeConfig, tx: mpsc::SyncSe
     // Compile the ignore matchers once, not once per root.
     let ignored_file_matchers = build_ignored_matchers(&config.ignored_file_patterns);
 
-    let mut file_count = 0usize;
-    let mut folder_count = 0usize;
+    let budget = WalkBudget::new(config);
     for root in &roots {
-        walk_files(
-            root,
-            config,
-            &ignored_file_matchers,
-            &tx,
-            &mut file_count,
-            &mut folder_count,
-        );
-        if file_count >= config.file_scan_limit {
+        walk_files(root, config, &ignored_file_matchers, &tx, &budget);
+        if budget.files_spent() {
             break;
         }
     }
+}
+
+/// The walk runs on several threads, so the file and folder limits are
+/// shared counters. A slot is taken before a candidate is sent, so neither
+/// limit is ever passed.
+struct WalkBudget {
+    files: AtomicUsize,
+    folders: AtomicUsize,
+    file_limit: usize,
+    folder_limit: usize,
+}
+
+impl WalkBudget {
+    fn new(config: &RuntimeConfig) -> Self {
+        Self {
+            files: AtomicUsize::new(0),
+            folders: AtomicUsize::new(0),
+            file_limit: config.file_scan_limit,
+            // Folders don't count toward the file limit; they get their own.
+            folder_limit: config.file_scan_limit.saturating_mul(FOLDER_BUDGET_FACTOR),
+        }
+    }
+
+    fn take(counter: &AtomicUsize, limit: usize) -> bool {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    fn take_file(&self) -> bool {
+        Self::take(&self.files, self.file_limit)
+    }
+
+    fn take_folder(&self) -> bool {
+        Self::take(&self.folders, self.folder_limit)
+    }
+
+    fn files_spent(&self) -> bool {
+        self.files.load(Ordering::Relaxed) >= self.file_limit
+    }
+}
+
+/// Up to four walker threads: most of the walk is waiting on the disk, and
+/// indexing runs beside the launcher, so it shouldn't take every core.
+fn walk_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_WALK_THREADS)
 }
 
 fn walk_files(
@@ -68,8 +112,7 @@ fn walk_files(
     config: &RuntimeConfig,
     ignored_file_matchers: &IgnoredFileMatchers,
     tx: &mpsc::SyncSender<Candidate>,
-    file_count: &mut usize,
-    folder_count: &mut usize,
+    budget: &WalkBudget,
 ) {
     if should_exclude_path(path, &config.file_exclude_paths) {
         return;
@@ -86,6 +129,7 @@ fn walk_files(
         .git_exclude(false)
         .parents(false)
         .max_depth(Some(config.file_scan_depth))
+        .threads(walk_threads())
         .filter_entry(move |entry| {
             let path_buf = entry.path();
             let Some(path_str) = path_buf.to_str() else {
@@ -119,67 +163,85 @@ fn walk_files(
             true
         });
 
-    for entry in walker.build().flatten() {
-        if *file_count >= config.file_scan_limit {
-            break;
-        }
+    walker.build_parallel().run(|| {
+        let tx = tx.clone();
+        Box::new(move |entry| {
+            let Ok(entry) = entry else {
+                return WalkState::Continue;
+            };
+            visit_entry(&entry, path, ignored_file_matchers, &tx, budget)
+        })
+    });
+}
 
-        let path_buf = entry.path();
-        let Some(path_str) = path_buf.to_str() else {
-            continue;
-        };
-        if path_str == path {
-            continue;
-        }
-
-        let Some(name) = path_buf.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-
-        let Some(metadata) = entry_metadata(&entry) else {
-            continue;
-        };
-        let modified_at = modified_unix_s(Some(&metadata));
-
-        if metadata.is_dir() {
-            // Folders don't count toward the file limit; they get their own.
-            if *folder_count >= config.file_scan_limit.saturating_mul(FOLDER_BUDGET_FACTOR) {
-                continue;
-            }
-            *folder_count += 1;
-            let key = format!(
-                "{FOLDER_CANDIDATE_ID_PREFIX}{}",
-                candidate_id_path_component(path_str)
-            );
-            let mut candidate = Candidate::new(&key, CandidateKind::Folder, name, path_str);
-            candidate.subtitle = Some(CandidateKind::Folder.as_str().into());
-            candidate.fs_modified_at_unix_s = modified_at;
-            let _ = tx.send(candidate);
-            continue;
-        }
-
-        if metadata.is_file() {
-            // Normalize the candidate with the same policy used for the
-            // pattern. Without this, a Windows pattern like `C:\tmp\*.log`
-            // becomes lowercase `c:/...`, while walker output like
-            // `C:/tmp/debug.log` can keep its original case and miss the glob.
-            if ignored_file_matchers.iter().any(|(policy, glob_set)| {
-                glob_set.is_match(&*policy.normalize_for_matching(path_str))
-            }) {
-                continue;
-            }
-
-            *file_count += 1;
-            let key = format!(
-                "{FILE_CANDIDATE_ID_PREFIX}{}",
-                candidate_id_path_component(path_str)
-            );
-            let mut candidate = Candidate::new(&key, CandidateKind::File, name, path_str);
-            candidate.subtitle = Some(CandidateKind::File.as_str().into());
-            candidate.fs_modified_at_unix_s = modified_at;
-            let _ = tx.send(candidate);
-        }
+fn visit_entry(
+    entry: &ignore::DirEntry,
+    root: &str,
+    ignored_file_matchers: &IgnoredFileMatchers,
+    tx: &mpsc::SyncSender<Candidate>,
+    budget: &WalkBudget,
+) -> WalkState {
+    if budget.files_spent() {
+        return WalkState::Quit;
     }
+
+    let path_buf = entry.path();
+    let Some(path_str) = path_buf.to_str() else {
+        return WalkState::Continue;
+    };
+    if path_str == root {
+        return WalkState::Continue;
+    }
+
+    let Some(name) = path_buf.file_name().and_then(|s| s.to_str()) else {
+        return WalkState::Continue;
+    };
+
+    let Some(metadata) = entry_metadata(entry) else {
+        return WalkState::Continue;
+    };
+    let modified_at = modified_unix_s(Some(&metadata));
+
+    if metadata.is_dir() {
+        if !budget.take_folder() {
+            return WalkState::Continue;
+        }
+        let key = format!(
+            "{FOLDER_CANDIDATE_ID_PREFIX}{}",
+            candidate_id_path_component(path_str)
+        );
+        let mut candidate = Candidate::new(&key, CandidateKind::Folder, name, path_str);
+        candidate.subtitle = Some(CandidateKind::Folder.as_str().into());
+        candidate.fs_modified_at_unix_s = modified_at;
+        let _ = tx.send(candidate);
+        return WalkState::Continue;
+    }
+
+    if metadata.is_file() {
+        // Normalize the candidate with the same policy used for the
+        // pattern. Without this, a Windows pattern like `C:\tmp\*.log`
+        // becomes lowercase `c:/...`, while walker output like
+        // `C:/tmp/debug.log` can keep its original case and miss the glob.
+        if ignored_file_matchers
+            .iter()
+            .any(|(policy, glob_set)| glob_set.is_match(&*policy.normalize_for_matching(path_str)))
+        {
+            return WalkState::Continue;
+        }
+
+        if !budget.take_file() {
+            return WalkState::Quit;
+        }
+        let key = format!(
+            "{FILE_CANDIDATE_ID_PREFIX}{}",
+            candidate_id_path_component(path_str)
+        );
+        let mut candidate = Candidate::new(&key, CandidateKind::File, name, path_str);
+        candidate.subtitle = Some(CandidateKind::File.as_str().into());
+        candidate.fs_modified_at_unix_s = modified_at;
+        let _ = tx.send(candidate);
+    }
+    WalkState::Continue
 }
 
 fn build_ignored_matchers(patterns: &[String]) -> IgnoredFileMatchers {
@@ -222,7 +284,7 @@ fn should_exclude_path(path: &str, file_exclude_paths: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{discover_local_files_and_folders, should_exclude_path};
+    use super::{FOLDER_BUDGET_FACTOR, discover_local_files_and_folders, should_exclude_path};
     use crate::config::RuntimeConfig;
     use crate::platform::paths::compile_ignore_matcher;
     use look_indexing::{Candidate, CandidateKind};
@@ -374,6 +436,40 @@ mod tests {
         };
         assert_eq!(kind_of("Projects"), CandidateKind::Folder);
         assert_eq!(kind_of("plan.txt"), CandidateKind::File);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_file_and_folder_limits_hold_across_walker_threads() {
+        let root = temp_path("budget");
+        for folder in 0..8 {
+            let dir = root.join(format!("folder{folder}"));
+            std::fs::create_dir_all(&dir).expect("should create test directories");
+            for file in 0..10 {
+                std::fs::write(dir.join(format!("file{file}.txt")), "x")
+                    .expect("should write file");
+            }
+        }
+
+        let candidates = discover_in(&root, 5);
+        let count = |kind: CandidateKind| {
+            candidates
+                .iter()
+                .filter(|candidate| candidate.kind == kind)
+                .count()
+        };
+        assert_eq!(count(CandidateKind::File), 5);
+        assert!(count(CandidateKind::Folder) <= 5 * FOLDER_BUDGET_FACTOR);
+
+        let everything = discover_in(&root, 1_000);
+        assert_eq!(
+            everything
+                .iter()
+                .filter(|candidate| candidate.kind == CandidateKind::File)
+                .count(),
+            80
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
