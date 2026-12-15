@@ -8,7 +8,7 @@ use globset::{GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
 use look_indexing::{Candidate, CandidateKind};
 use std::collections::{BinaryHeap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::UNIX_EPOCH;
@@ -390,8 +390,8 @@ fn walker_row(path: &str, name: &str, is_dir: bool, modified_at: Option<i64>) ->
 pub struct FileChanges {
     /// A row for each path that is there and that the walk would list.
     pub rows: Vec<Candidate>,
-    /// Paths to forget along with every row under them: gone, or no longer
-    /// listed (renamed hidden, moved under an ignored folder).
+    /// Paths to forget along with every row under them: a path the walk
+    /// could list that is no longer there.
     pub gone: Vec<String>,
     /// A folder came in with something inside it. Its row is in `rows`, but
     /// only a walk lists what it holds.
@@ -404,83 +404,123 @@ impl FileChanges {
     }
 }
 
-/// Turns the paths a watcher reported into rows to write and paths to drop,
-/// by the walk's own rules: under a file root, no deeper than the scan depth,
-/// no hidden or skipped name on the way, not excluded, and for a file not
-/// ignored. Each path is looked at as it is now, so the kind of event
-/// doesn't matter. A path under no file root is left out. The limits are
-/// not counted: the next full walk settles those.
-pub fn file_changes(config: &RuntimeConfig, paths: &[PathBuf]) -> FileChanges {
-    let mut roots: Vec<&str> = config
-        .file_scan_roots
-        .iter()
-        .chain(&config.file_scan_extra_roots)
-        .map(String::as_str)
-        .filter(|root| !root.trim().is_empty())
-        .collect();
-    // The deepest root first, where roots nest.
-    roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
-    let ignored = build_ignored_matchers(&config.ignored_file_patterns);
+/// Where the walk looks and what it passes over, read once from the config,
+/// so the watcher can drop a path the walk would never list before it counts
+/// it: a build writing thousands of files under `node_modules` or `.git`
+/// must not ask for a walk or a write.
+pub struct FileScope {
+    /// The deepest root first, where roots nest.
+    roots: Vec<String>,
+    excluded: Vec<String>,
+    skipped: Vec<String>,
+    depth: usize,
+    ignored: IgnoredFileMatchers,
+    /// What the walk keeps at most: files, and folders on their own budget.
+    pub file_limit: usize,
+    pub folder_limit: usize,
+}
 
+impl FileScope {
+    pub fn new(config: &RuntimeConfig) -> Self {
+        let mut roots: Vec<String> = config
+            .file_scan_roots
+            .iter()
+            .chain(&config.file_scan_extra_roots)
+            .filter(|root| !root.trim().is_empty())
+            .cloned()
+            .collect();
+        roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+        roots.dedup();
+        Self {
+            roots,
+            excluded: config.file_exclude_paths.clone(),
+            skipped: config.skip_dir_names.clone(),
+            depth: config.file_scan_depth,
+            ignored: build_ignored_matchers(&config.ignored_file_patterns),
+            file_limit: config.file_scan_limit,
+            folder_limit: config.file_scan_limit.saturating_mul(FOLDER_BUDGET_FACTOR),
+        }
+    }
+
+    /// Which root `path` is under (its place in the deepest-first list) and
+    /// how deep below it, when the walk could list it: under a root and not
+    /// the root itself, no hidden or skipped name on the way, no deeper than
+    /// the scan depth, not excluded. Says nothing about whether it is there.
+    pub fn place(&self, path: &Path) -> Option<(usize, usize)> {
+        let path_str = path.to_str()?;
+        let (root_index, root, below) = self
+            .roots
+            .iter()
+            .enumerate()
+            .find_map(|(index, root)| Some((index, root, path.strip_prefix(root).ok()?)))?;
+        let depth = below.components().count();
+        let names_listed = below.components().all(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|name| !name.starts_with('.') && !should_skip_dir(name, &self.skipped))
+        });
+        (depth > 0
+            && depth <= self.depth
+            && names_listed
+            && !should_exclude_path(root, &self.excluded)
+            && !should_exclude_path(path_str, &self.excluded))
+        .then_some((root_index, depth))
+    }
+
+    fn ignores(&self, path: &str) -> bool {
+        self.ignored
+            .iter()
+            .any(|(policy, glob_set)| glob_set.is_match(&*policy.normalize_for_matching(path)))
+    }
+}
+
+/// What some changed paths come to: a row for each that is there now and
+/// that the walk would list, by the walk's own rules, and each path that went
+/// to forget. A path the walk could never list (outside every root, hidden,
+/// skipped, too deep, excluded, an ignored file) is left out: it has no row
+/// to add or drop. Each path is looked at as it is now, so the kind of event
+/// doesn't matter. The limits are not counted here; see
+/// [`crate::QueryEngine::trim_to_walk_cut`].
+pub fn file_changes(scope: &FileScope, paths: &[PathBuf]) -> FileChanges {
     let mut changes = FileChanges::default();
     let mut seen = HashSet::new();
     for path in paths {
         if !seen.insert(path.as_path()) {
             continue;
         }
-        let Some(path_str) = path.to_str() else {
+        let (Some(path_str), Some((_, depth))) = (path.to_str(), scope.place(path)) else {
             continue;
         };
-        let Some((root, below)) = roots
-            .iter()
-            .find_map(|root| Some((*root, path.strip_prefix(root).ok()?)))
-        else {
-            continue;
-        };
-        let depth = below.components().count();
-        if depth == 0 || should_exclude_path(root, &config.file_exclude_paths) {
-            continue;
-        }
-        let names_listed = below.components().all(|part| {
-            part.as_os_str().to_str().is_some_and(|name| {
-                !name.starts_with('.') && !should_skip_dir(name, &config.skip_dir_names)
-            })
-        });
-        let listed = (names_listed
-            && depth <= config.file_scan_depth
-            && !should_exclude_path(path_str, &config.file_exclude_paths))
-        .then(|| std::fs::metadata(path).ok())
-        .flatten();
-        let name = below
+        let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default();
-        match listed {
-            Some(metadata) if metadata.is_dir() => {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_dir() => {
                 changes.rows.push(walker_row(
                     path_str,
                     name,
                     true,
                     modified_unix_s(Some(&metadata)),
                 ));
-                let has_inside = depth < config.file_scan_depth
+                let has_inside = depth < scope.depth
                     && std::fs::read_dir(path).is_ok_and(|mut inside| inside.next().is_some());
                 changes.needs_walk |= has_inside;
             }
-            Some(metadata)
-                if metadata.is_file()
-                    && !ignored.iter().any(|(policy, glob_set)| {
-                        glob_set.is_match(&*policy.normalize_for_matching(path_str))
-                    }) =>
-            {
-                changes.rows.push(walker_row(
-                    path_str,
-                    name,
-                    false,
-                    modified_unix_s(Some(&metadata)),
-                ));
+            Ok(metadata) if metadata.is_file() => {
+                if !scope.ignores(path_str) {
+                    changes.rows.push(walker_row(
+                        path_str,
+                        name,
+                        false,
+                        modified_unix_s(Some(&metadata)),
+                    ));
+                }
             }
-            _ => changes.gone.push(path_str.to_string()),
+            // A link to nowhere, or something neither file nor folder: the
+            // walk lists neither, so a row it once had for the path goes.
+            Ok(_) => changes.gone.push(path_str.to_string()),
+            Err(_) => changes.gone.push(path_str.to_string()),
         }
     }
     changes
@@ -527,7 +567,8 @@ fn should_exclude_path(path: &str, file_exclude_paths: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        FOLDER_BUDGET_FACTOR, discover_local_files_and_folders, file_changes, should_exclude_path,
+        FOLDER_BUDGET_FACTOR, FileScope, discover_local_files_and_folders, file_changes,
+        should_exclude_path,
     };
     use crate::config::RuntimeConfig;
     use crate::platform::paths::compile_ignore_matcher;
@@ -687,8 +728,9 @@ mod tests {
                 .expect("the walk lists it")
         };
 
+        let scope = FileScope::new(&config);
         let changes = file_changes(
-            &config,
+            &scope,
             &[
                 root.join("notes.md"),
                 root.join("empty"),
@@ -707,20 +749,46 @@ mod tests {
             same(&[walked_row("notes.md"), walked_row("empty")])
         );
         let gone = |name: &str| root.join(name).to_string_lossy().into_owned();
-        assert_eq!(
-            changes.gone,
-            vec![
-                gone(".hidden"),
-                gone("debug.log"),
-                gone("a/b/c/d/deep.txt"),
-                gone("missing.txt"),
-            ]
-        );
+        // Hidden, ignored and too deep were never listed: nothing to drop.
+        assert_eq!(changes.gone, vec![gone("missing.txt")]);
         assert!(!changes.needs_walk, "an empty folder lists nothing more");
 
-        let full = file_changes(&config, &[root.join("full")]);
+        let full = file_changes(&scope, &[root.join("full")]);
         assert_eq!(same(&full.rows), same(&[walked_row("full")]));
         assert!(full.needs_walk, "only a walk lists what a folder holds");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A build churning under `node_modules`, `.git` or `target`, or below
+    /// the scan depth, is nothing the walk lists: no row, no drop, no walk.
+    #[test]
+    fn paths_the_walk_skips_come_to_nothing() {
+        let root = temp_path("skipped-churn");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).expect("should create folders");
+        let config = RuntimeConfig {
+            file_scan_roots: vec![root.to_string_lossy().into_owned()],
+            file_scan_depth: 3,
+            file_scan_limit: 100,
+            skip_dir_names: vec!["node_modules".into(), "target".into()],
+            ..Default::default()
+        };
+        let scope = FileScope::new(&config);
+        let mut paths: Vec<std::path::PathBuf> = (0..300)
+            .map(|i| repo.join("node_modules/pkg").join(format!("f{i}.js")))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, "x").expect("should write file");
+        }
+        paths.push(repo.join(".git/index"));
+        paths.push(repo.join("target/debug/app.exe"));
+        paths.push(repo.join("a/b/c/too-deep.txt"));
+        assert!(paths.iter().all(|path| scope.place(path).is_none()));
+        let changes = file_changes(&scope, &paths);
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(!changes.needs_walk);
+        assert_eq!(scope.place(&repo.join("notes.md")), Some((0, 2)));
+        assert_eq!(scope.place(&root), None, "the root itself has no row");
         let _ = std::fs::remove_dir_all(&root);
     }
 

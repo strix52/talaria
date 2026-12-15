@@ -23,7 +23,7 @@ pub(crate) static SOURCES_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::ne
 
 pub use action::{ActionKind, LaunchAction};
 use config::RuntimeConfig;
-pub use index::{FileChanges, file_changes};
+pub use index::{FileChanges, FileScope, file_changes};
 /// Re-exported so a shell can validate a usage verb without depending on the
 /// indexing crate for one enum.
 pub use look_indexing::UsageAction;
@@ -600,6 +600,47 @@ impl QueryEngine {
         }
     }
 
+    /// Holds back watcher rows the walk would not have kept. Once the walk
+    /// filled its limit for a kind (files, or folders on their own budget), a
+    /// new row deeper than the deepest one of that kind kept under the same
+    /// root waits for the next walk; under a root the walk kept nothing from,
+    /// every new row waits. A row the index already has is always replaced.
+    pub fn trim_to_walk_cut(&self, changes: &mut FileChanges, scope: &FileScope) {
+        let kind_of = |candidate: &Candidate| usize::from(candidate.kind == CandidateKind::Folder);
+        let mut counts = [0_usize; 2];
+        let mut deepest: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut ids = HashSet::new();
+        for indexed in &self.candidates {
+            let candidate = &indexed.candidate;
+            if !search::is_walker_row(candidate) {
+                continue;
+            }
+            let kind = kind_of(candidate);
+            counts[kind] += 1;
+            ids.insert(&*candidate.id);
+            if let Some((root, depth)) = scope.place(std::path::Path::new(&*candidate.path)) {
+                let cut = deepest.entry((kind, root)).or_insert(depth);
+                *cut = (*cut).max(depth);
+            }
+        }
+        let limits = [scope.file_limit, scope.folder_limit];
+        changes.rows.retain(|row| {
+            let kind = kind_of(row);
+            if ids.contains(&*row.id) {
+                return true;
+            }
+            if counts[kind] < limits[kind] {
+                counts[kind] += 1;
+                return true;
+            }
+            scope
+                .place(std::path::Path::new(&*row.path))
+                .is_some_and(|(root, depth)| {
+                    deepest.get(&(kind, root)).is_some_and(|&cut| depth <= cut)
+                })
+        });
+    }
+
     /// Takes out one candidate. The last one moves into its place, so the
     /// maps that hold candidate indices follow it there.
     fn remove_candidate(&mut self, index: usize) {
@@ -758,6 +799,37 @@ mod tests {
             .collect();
         ids.sort();
         ids
+    }
+
+    /// At the walk's file limit, a watcher row deeper than what the walk kept
+    /// under its root waits for the next walk; a shallow one, a row the index
+    /// has, and a folder (on its own budget) go in.
+    #[test]
+    fn watcher_rows_past_the_walks_cut_wait_for_the_next_walk() {
+        let engine = QueryEngine::new(vec![
+            walked(CandidateKind::File, "/r/a.txt"),
+            walked(CandidateKind::File, "/r/x/b.txt"),
+        ]);
+        let scope = FileScope::new(&config::RuntimeConfig {
+            file_scan_roots: vec!["/r".into()],
+            file_scan_extra_roots: vec!["/s".into()],
+            file_scan_depth: 5,
+            file_scan_limit: 2,
+            ..Default::default()
+        });
+        let mut changes = FileChanges {
+            rows: vec![
+                walked(CandidateKind::File, "/r/x/b.txt"),
+                walked(CandidateKind::File, "/r/y/c.txt"),
+                walked(CandidateKind::File, "/r/x/y/deep.txt"),
+                walked(CandidateKind::File, "/s/other.txt"),
+                walked(CandidateKind::Folder, "/r/x/y/z"),
+            ],
+            ..Default::default()
+        };
+        engine.trim_to_walk_cut(&mut changes, &scope);
+        let kept: Vec<&str> = changes.rows.iter().map(|row| row.path.as_ref()).collect();
+        assert_eq!(kept, vec!["/r/x/b.txt", "/r/y/c.txt", "/r/x/y/z"]);
     }
 
     #[test]

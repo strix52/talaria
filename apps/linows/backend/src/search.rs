@@ -150,6 +150,8 @@ pub fn reload_config(
     RuntimeConfig::invalidate_cache();
     crate::config::invalidate_cache();
     state.forget_quick_files();
+    // The roots and skip rules may have moved.
+    state.restart_watchers();
     rebind();
     crate::connectors::start(state);
     // Before the index pass, never after: the pass reads the rows these blocks

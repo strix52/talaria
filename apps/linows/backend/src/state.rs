@@ -2,7 +2,7 @@ use look_engine::BootstrapScope;
 use look_engine::QueryEngine;
 use look_engine::QuickFiles;
 use look_engine::config::RuntimeConfig;
-use look_engine::{FileChanges, file_changes};
+use look_engine::{FileChanges, FileScope, file_changes};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::env;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const WATCHER_DEBOUNCE_SECS: u64 = 2;
 const WATCHER_POLL_MS: u64 = 500;
@@ -23,12 +23,21 @@ const WATCHER_REFRESH_COOLDOWN_MS: u64 = 10_000;
 /// (an unzip, a move of many files) lands as one write.
 const APPLY_DEBOUNCE_MS: u64 = 300;
 /// A burst with more paths than this is walked instead: past this many, one
-/// walk costs less than looking at each path.
+/// walk costs less than looking at each path. Only paths the walk could list
+/// count, so a build churning under `node_modules` or `target` never gets
+/// here.
 const MAX_APPLIED_PATHS: usize = 256;
 /// A summon walks the files again once the last walk is older than this, even
-/// with the watcher running: Windows drops change events when a burst
-/// overflows its buffer, and nothing reports it.
+/// with the watcher running. The watch can stop without a word: Windows drops
+/// events when a burst overflows its buffer, and notify can end a watch on an
+/// error it doesn't report. This walk is the net under all of that.
 const FULL_WALK_EVERY_MS: u64 = 10 * 60 * 1000;
+/// For [`FULL_WALK_EVERY_MS`] after a burst too big to apply, the likeliest
+/// time for a dropped buffer, a summon walks once the last walk is this old.
+const WALK_SOON_MS: u64 = 2 * 60 * 1000;
+/// How often the watcher checks that its roots are still there: a watched
+/// folder that is deleted ends its watch silently.
+const ROOT_CHECK_EVERY: Duration = Duration::from_secs(5);
 
 /// Exact filenames that the watcher should ignore - OS metadata droppings
 /// that file managers create as a side effect of normal directory access.
@@ -98,7 +107,9 @@ struct WatcherStatePtrs {
     engine_lock: usize,
     last_refresh_at: usize,
     last_files_walk: usize,
+    last_big_burst: usize,
     watching: usize,
+    generation: usize,
 }
 
 pub struct AppState {
@@ -115,10 +126,15 @@ pub struct AppState {
     last_refresh_completed_unix_ms: AtomicU64,
     /// UNIX millis of the last refresh that walked the files, `0` for none.
     last_files_walk_unix_ms: AtomicU64,
+    /// UNIX millis of the last burst too big to apply, `0` for none.
+    last_big_burst_unix_ms: AtomicU64,
     /// The watchers are up on every root, so the files stay current between
     /// walks. Off, every summon walks again, as before the watcher applied
     /// events.
     watching: AtomicBool,
+    /// Bumped each time the watchers start, so a thread that is winding down
+    /// after a config reload can't turn `watching` off under its successor.
+    watcher_generation: AtomicU64,
     watcher_control: Mutex<Option<mpsc::Sender<()>>>,
     /// Where plain search may show files from, built from the config on the
     /// first search after a load and kept until the config is read again.
@@ -145,7 +161,9 @@ impl AppState {
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
             last_files_walk_unix_ms: AtomicU64::new(0),
+            last_big_burst_unix_ms: AtomicU64::new(0),
             watching: AtomicBool::new(false),
+            watcher_generation: AtomicU64::new(0),
             watcher_control: Mutex::new(None),
             quick_files: RwLock::new(None),
         };
@@ -232,6 +250,7 @@ impl AppState {
             || !self.watching.load(Ordering::Acquire)
             || walk_due(
                 self.last_files_walk_unix_ms.load(Ordering::Acquire),
+                self.last_big_burst_unix_ms.load(Ordering::Acquire),
                 now_unix_ms(),
             )
         {
@@ -299,15 +318,35 @@ impl AppState {
             engine_lock: &self.engine as *const RwLock<QueryEngine> as usize,
             last_refresh_at: &self.last_refresh_completed_unix_ms as *const AtomicU64 as usize,
             last_files_walk: &self.last_files_walk_unix_ms as *const AtomicU64 as usize,
+            last_big_burst: &self.last_big_burst_unix_ms as *const AtomicU64 as usize,
             watching: &self.watching as *const AtomicBool as usize,
+            generation: &self.watcher_generation as *const AtomicU64 as usize,
         }
     }
 
+    /// The config was read again: watch its roots now, with its skip rules.
+    pub fn restart_watchers(&self) {
+        self.start_index_watchers();
+    }
+
     fn start_index_watchers(&self) {
+        // The previous watchers stop first; from here only this start's
+        // thread may say whether the roots are watched.
+        if let Some(stop) = self
+            .watcher_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = stop.send(());
+        }
+        let generation = self.watcher_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.watching.store(false, Ordering::Release);
         let config = RuntimeConfig::load_cached();
         if !config.lazy_indexing_enabled {
             return;
         }
+        let scope = FileScope::new(&config);
 
         // Apps roots: small directories holding Start menu shortcuts. Safe to
         // watch recursively - inode budget is tiny.
@@ -349,13 +388,21 @@ impl AppState {
         // SAFETY: AppState lives for the app's lifetime, so the addresses
         // remain valid for the watcher thread and any reindex worker it spawns.
         thread::spawn(move || {
-            let (change_version, in_progress, last_refresh_at, watching) = unsafe {
+            let (change_version, in_progress, last_refresh_at, last_big_burst, watching, current) = unsafe {
                 (
                     &*(ptrs.change_version as *const AtomicU64),
                     &*(ptrs.in_progress as *const AtomicBool),
                     &*(ptrs.last_refresh_at as *const AtomicU64),
+                    &*(ptrs.last_big_burst as *const AtomicU64),
                     &*(ptrs.watching as *const AtomicBool),
+                    &*(ptrs.generation as *const AtomicU64),
                 )
+            };
+            // Only the newest start's thread speaks for the watch.
+            let set_watching = |on: bool| {
+                if current.load(Ordering::Acquire) == generation {
+                    watching.store(on, Ordering::Release);
+                }
             };
 
             let (event_tx, event_rx) = mpsc::channel::<notify::Result<Event>>();
@@ -384,19 +431,22 @@ impl AppState {
                 }
             }
             // A root left unwatched would go stale between walks.
-            watching.store(armed, Ordering::Release);
+            set_watching(armed);
 
             let apps_roots_paths: Vec<PathBuf> = apps_roots.iter().map(PathBuf::from).collect();
-            let file_roots_paths: Vec<PathBuf> = file_roots.iter().map(PathBuf::from).collect();
+            let all_roots: Vec<PathBuf> = apps_roots
+                .iter()
+                .chain(&file_roots)
+                .map(PathBuf::from)
+                .collect();
 
-            let debounce = std::time::Duration::from_secs(WATCHER_DEBOUNCE_SECS);
-            let apply_debounce = std::time::Duration::from_millis(APPLY_DEBOUNCE_MS);
+            let debounce = Duration::from_secs(WATCHER_DEBOUNCE_SECS);
             let mut last_dirty_at: Option<Instant> = None;
             let mut apps_dirty = false;
             let mut files_dirty = false;
-            // File paths an event named, waiting to be looked at again.
-            let mut pending: Vec<PathBuf> = Vec::new();
-            let mut last_path_at: Option<Instant> = None;
+            let mut burst = Burst::default();
+            let mut roots_checked_at = Instant::now();
+            let mut roots_gone = false;
             let mark_dirty = |label: &str| {
                 let v = change_version.fetch_add(1, Ordering::AcqRel);
                 eprintln!("[watcher] dirty! v={} {label}", v + 1);
@@ -408,7 +458,8 @@ impl AppState {
                     break;
                 }
 
-                match event_rx.recv_timeout(std::time::Duration::from_millis(WATCHER_POLL_MS)) {
+                let mut step = BurstStep::Wait;
+                match event_rx.recv_timeout(Duration::from_millis(WATCHER_POLL_MS)) {
                     Ok(Ok(event)) => {
                         // Only relevant events update dirty state, but we always
                         // fall through to the debounce check below - otherwise a
@@ -427,42 +478,52 @@ impl AppState {
                                 event.kind, event.paths
                             )));
                         }
-                        let paths = file_paths_to_check(&event, &file_roots_paths);
-                        if !paths.is_empty() {
-                            pending.extend(paths);
-                            last_path_at = Some(Instant::now());
-                        }
+                        burst.add(file_paths_to_check(&event, &scope), Instant::now());
                     }
                     // A watch broke: walk to catch up, and walk on every
                     // summon from here, as the watch may be gone.
                     Ok(Err(err)) => {
                         eprintln!("[watcher] error: {err}");
-                        watching.store(false, Ordering::Release);
+                        set_watching(false);
                         apps_dirty = true;
-                        files_dirty = true;
-                        last_dirty_at = Some(mark_dirty("after a watch error"));
+                        step = burst.broke();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
 
+                // A deleted root ends its watch without an error.
+                if !roots_gone && roots_checked_at.elapsed() >= ROOT_CHECK_EVERY {
+                    roots_checked_at = Instant::now();
+                    if let Some(gone) = all_roots.iter().find(|root| !root.exists()) {
+                        eprintln!("[watcher] root went: {}", gone.display());
+                        roots_gone = true;
+                        set_watching(false);
+                        apps_dirty = true;
+                        step = BurstStep::Walk { big: false };
+                    }
+                }
+
                 // The burst is over: write the paths it named, or walk if it
                 // named too many. A refresh holding the slot is waited out.
-                if let Some(t) = last_path_at
-                    && t.elapsed() >= apply_debounce
-                {
-                    if pending.len() > MAX_APPLIED_PATHS {
-                        pending.clear();
-                        last_path_at = None;
+                if matches!(step, BurstStep::Wait) {
+                    step = burst.step(Instant::now(), || {
+                        in_progress
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    });
+                }
+                match step {
+                    BurstStep::Wait => {}
+                    BurstStep::Walk { big } => {
+                        if big {
+                            last_big_burst.store(now_unix_ms(), Ordering::Release);
+                        }
                         files_dirty = true;
-                        last_dirty_at = Some(mark_dirty("files, too many to apply"));
-                    } else if in_progress
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        let paths = std::mem::take(&mut pending);
-                        last_path_at = None;
-                        if apply_file_paths(ptrs, &paths) {
+                        last_dirty_at = Some(mark_dirty("files, a walk settles it"));
+                    }
+                    BurstStep::Apply(paths) => {
+                        if apply_file_paths(ptrs, &scope, &paths) {
                             files_dirty = true;
                             last_dirty_at = Some(mark_dirty("files, a folder came in"));
                         }
@@ -510,7 +571,7 @@ impl AppState {
                     );
                 }
             }
-            watching.store(false, Ordering::Release);
+            set_watching(false);
         });
     }
 
@@ -660,7 +721,7 @@ fn run_refresh(
 /// walk. The caller has taken the slot; it is let go here. `true` when a walk
 /// is still needed: a folder came in with something inside it, or the store
 /// refused the write.
-fn apply_file_paths(ptrs: WatcherStatePtrs, paths: &[PathBuf]) -> bool {
+fn apply_file_paths(ptrs: WatcherStatePtrs, scope: &FileScope, paths: &[PathBuf]) -> bool {
     let needs_walk = {
         // SAFETY: as in `run_refresh`.
         let (engine_lock, in_progress) = unsafe {
@@ -671,7 +732,11 @@ fn apply_file_paths(ptrs: WatcherStatePtrs, paths: &[PathBuf]) -> bool {
         };
         let _slot = RefreshSlotGuard { flag: in_progress };
         let started_at = Instant::now();
-        let changes = file_changes(&RuntimeConfig::load_cached(), paths);
+        let mut changes = file_changes(scope, paths);
+        engine_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .trim_to_walk_cut(&mut changes, scope);
         if changes.is_empty() {
             changes.needs_walk
         } else {
@@ -708,16 +773,92 @@ fn apply_changes(
 }
 
 /// Whether a summon should walk the files again, the last walk having ended
-/// at `last_walk` (`0`: never).
-fn walk_due(last_walk: u64, now: u64) -> bool {
-    last_walk == 0 || now.saturating_sub(last_walk) >= FULL_WALK_EVERY_MS
+/// at `last_walk` and the last burst too big to apply at `last_big_burst`
+/// (`0`: never, for either).
+fn walk_due(last_walk: u64, last_big_burst: u64, now: u64) -> bool {
+    let since_walk = now.saturating_sub(last_walk);
+    let after_big_burst =
+        last_big_burst != 0 && now.saturating_sub(last_big_burst) < FULL_WALK_EVERY_MS;
+    last_walk == 0
+        || since_walk >= FULL_WALK_EVERY_MS
+        || (after_big_burst && since_walk >= WALK_SOON_MS)
 }
 
-/// The paths of an event under a file root to look at again. A path that
+/// What the watcher does with the file paths a burst named. Kept apart from
+/// the thread, so the debounce, the wait for the refresh slot, the switch to
+/// a walk past [`MAX_APPLIED_PATHS`] and a broken watch can be tested.
+#[derive(Default)]
+struct Burst {
+    paths: Vec<PathBuf>,
+    /// The burst named more paths than are worth applying one by one: a walk
+    /// settles it, and no more paths are kept until it ends.
+    overflowed: bool,
+    last_at: Option<Instant>,
+}
+
+#[derive(Debug, PartialEq)]
+enum BurstStep {
+    Wait,
+    /// Write these paths' rows; the refresh slot is taken.
+    Apply(Vec<PathBuf>),
+    /// Walk the files; `big` when the burst outgrew applying.
+    Walk {
+        big: bool,
+    },
+}
+
+impl Burst {
+    fn add(&mut self, paths: Vec<PathBuf>, now: Instant) {
+        if paths.is_empty() {
+            return;
+        }
+        self.last_at = Some(now);
+        if self.overflowed {
+            return;
+        }
+        self.paths.extend(paths);
+        if self.paths.len() > MAX_APPLIED_PATHS {
+            self.paths = Vec::new();
+            self.overflowed = true;
+        }
+    }
+
+    /// Once the burst has been quiet for [`APPLY_DEBOUNCE_MS`]: a walk if it
+    /// overflowed, else its paths if `take_slot` gets the refresh slot. A
+    /// held slot is waited out with the paths kept.
+    fn step(&mut self, now: Instant, take_slot: impl FnOnce() -> bool) -> BurstStep {
+        let Some(last_at) = self.last_at else {
+            return BurstStep::Wait;
+        };
+        if now.saturating_duration_since(last_at) < Duration::from_millis(APPLY_DEBOUNCE_MS) {
+            return BurstStep::Wait;
+        }
+        if self.overflowed {
+            *self = Self::default();
+            return BurstStep::Walk { big: true };
+        }
+        if !take_slot() {
+            return BurstStep::Wait;
+        }
+        let paths = std::mem::take(&mut self.paths);
+        *self = Self::default();
+        BurstStep::Apply(paths)
+    }
+
+    /// A watch broke: what was gathered may be partial, so a walk catches up.
+    fn broke(&mut self) -> BurstStep {
+        *self = Self::default();
+        BurstStep::Walk { big: false }
+    }
+}
+
+/// The paths of an event to look at again: only ones the walk could list
+/// (under a file root, not hidden, skipped or too deep), so churn the walk
+/// passes over never counts. A path that
 /// appeared counts unless it is noise (a swap file, a partial download); one
 /// that went counts even then, so a row the walk once listed for it goes too.
 /// Content and attribute edits change no row.
-fn file_paths_to_check(event: &Event, roots: &[PathBuf]) -> Vec<PathBuf> {
+fn file_paths_to_check(event: &Event, scope: &FileScope) -> Vec<PathBuf> {
     let structural = matches!(
         event.kind,
         EventKind::Create(_)
@@ -739,7 +880,7 @@ fn file_paths_to_check(event: &Event, roots: &[PathBuf]) -> Vec<PathBuf> {
         .iter()
         .enumerate()
         .filter(|(index, path)| {
-            path_under_any(path, roots) && (went(*index) || !is_noisy_path(path))
+            scope.place(path).is_some() && (went(*index) || !is_noisy_path(path))
         })
         .map(|(_, path)| path.clone())
         .collect()
@@ -1003,11 +1144,20 @@ mod tests {
         assert!(!path_under_any(Path::new("/tmp/scratch.txt"), &roots));
     }
 
+    fn downloads_scope() -> FileScope {
+        FileScope::new(&RuntimeConfig {
+            file_scan_roots: vec!["C:/Users/u/Downloads".into()],
+            file_scan_extra_roots: Vec::new(),
+            file_scan_depth: 3,
+            ..Default::default()
+        })
+    }
+
     #[test]
     fn file_events_name_the_paths_to_look_at_again() {
-        let roots = vec![PathBuf::from("C:/Users/u/Downloads")];
+        let scope = downloads_scope();
         let paths = |kind: EventKind, paths: &[&str]| -> Vec<String> {
-            file_paths_to_check(&ev(kind, paths), &roots)
+            file_paths_to_check(&ev(kind, paths), &scope)
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect()
@@ -1051,13 +1201,95 @@ mod tests {
             .is_empty()
         );
         assert!(paths(EventKind::Create(CreateKind::File), &["C:/Temp/x.txt"]).is_empty());
+        // Nor do the folders the walk skips, or anything below its depth.
+        for skipped in [
+            "C:/Users/u/Downloads/repo/node_modules/pkg/index.js",
+            "C:/Users/u/Downloads/repo/.git/index",
+            "C:/Users/u/Downloads/repo/target/debug/app.exe",
+            "C:/Users/u/Downloads/a/b/c/too-deep.txt",
+        ] {
+            assert!(
+                paths(EventKind::Remove(RemoveKind::File), &[skipped]).is_empty(),
+                "{skipped}"
+            );
+        }
+    }
+
+    /// 300 paths under `repo/node_modules` during a build: none reaches the
+    /// burst, so they ask for no walk and no write.
+    #[test]
+    fn a_build_under_node_modules_asks_for_no_walk_and_no_write() {
+        let scope = downloads_scope();
+        let start = Instant::now();
+        let mut burst = Burst::default();
+        for i in 0..300 {
+            let event = ev(
+                EventKind::Create(CreateKind::File),
+                &[&format!("C:/Users/u/Downloads/repo/node_modules/p/f{i}.js")],
+            );
+            burst.add(file_paths_to_check(&event, &scope), start);
+        }
+        let later = start + Duration::from_secs(5);
+        let mut slot_asked = false;
+        let step = burst.step(later, || {
+            slot_asked = true;
+            true
+        });
+        assert_eq!(step, BurstStep::Wait);
+        assert!(!slot_asked, "nothing to write, so the slot isn't taken");
+    }
+
+    #[test]
+    fn a_burst_waits_for_quiet_and_the_slot_then_applies_or_walks() {
+        let start = Instant::now();
+        let quiet = start + Duration::from_millis(APPLY_DEBOUNCE_MS);
+        let path = |i: usize| PathBuf::from(format!("C:/Users/u/Downloads/f{i}.txt"));
+
+        let mut burst = Burst::default();
+        burst.add(vec![path(0), path(1)], start);
+        let too_soon = start + Duration::from_millis(APPLY_DEBOUNCE_MS - 1);
+        assert_eq!(burst.step(too_soon, || true), BurstStep::Wait);
+        // A refresh holds the slot: the paths wait with it.
+        assert_eq!(burst.step(quiet, || false), BurstStep::Wait);
+        assert_eq!(
+            burst.step(quiet, || true),
+            BurstStep::Apply(vec![path(0), path(1)])
+        );
+        assert_eq!(burst.step(quiet, || true), BurstStep::Wait, "nothing left");
+
+        // Past the cap the burst stops keeping paths and walks once.
+        let mut burst = Burst::default();
+        for i in 0..=MAX_APPLIED_PATHS {
+            burst.add(vec![path(i)], start);
+        }
+        assert!(burst.overflowed && burst.paths.is_empty());
+        burst.add(vec![path(9999)], start);
+        assert!(burst.paths.is_empty(), "no more paths are kept");
+        assert_eq!(
+            burst.step(quiet, || panic!("a walk takes its own slot")),
+            BurstStep::Walk { big: true }
+        );
+        assert_eq!(burst.step(quiet, || true), BurstStep::Wait);
+
+        // A broken watch drops what was gathered and walks.
+        let mut burst = Burst::default();
+        burst.add(vec![path(0)], start);
+        assert_eq!(burst.broke(), BurstStep::Walk { big: false });
+        assert_eq!(burst.step(quiet, || true), BurstStep::Wait);
     }
 
     #[test]
     fn a_summon_walks_again_only_when_the_last_walk_is_old() {
-        assert!(walk_due(0, 5), "never walked");
-        assert!(!walk_due(1_000, 1_000 + FULL_WALK_EVERY_MS - 1));
-        assert!(walk_due(1_000, 1_000 + FULL_WALK_EVERY_MS));
+        assert!(walk_due(0, 0, 5), "never walked");
+        assert!(!walk_due(1_000, 0, 1_000 + FULL_WALK_EVERY_MS - 1));
+        assert!(walk_due(1_000, 0, 1_000 + FULL_WALK_EVERY_MS));
+        // After a burst too big to apply, the walk comes round sooner.
+        let burst = 1_000;
+        let walked = burst + 100;
+        assert!(!walk_due(walked, burst, walked + WALK_SOON_MS - 1));
+        assert!(walk_due(walked, burst, walked + WALK_SOON_MS));
+        let long_after = burst + FULL_WALK_EVERY_MS;
+        assert!(!walk_due(long_after, burst, long_after + WALK_SOON_MS));
     }
 
     #[test]
@@ -1070,7 +1302,9 @@ mod tests {
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
             last_files_walk_unix_ms: AtomicU64::new(0),
+            last_big_burst_unix_ms: AtomicU64::new(0),
             watching: AtomicBool::new(false),
+            watcher_generation: AtomicU64::new(0),
             watcher_control: Mutex::new(None),
             quick_files: RwLock::new(None),
         };
