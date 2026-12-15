@@ -1,12 +1,13 @@
 use look_engine::BootstrapScope;
 use look_engine::QueryEngine;
+use look_engine::QuickFiles;
 use look_engine::config::RuntimeConfig;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -100,6 +101,9 @@ pub struct AppState {
     /// `0` means "no refresh has completed yet" - first run is always allowed.
     last_refresh_completed_unix_ms: AtomicU64,
     watcher_control: Mutex<Option<mpsc::Sender<()>>>,
+    /// Where plain search may show files from, built from the config on the
+    /// first search after a load and kept until the config is read again.
+    quick_files: RwLock<Option<Arc<QuickFiles>>>,
 }
 
 impl Default for AppState {
@@ -122,6 +126,7 @@ impl AppState {
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
             watcher_control: Mutex::new(None),
+            quick_files: RwLock::new(None),
         };
 
         state.start_index_watchers();
@@ -131,6 +136,28 @@ impl AppState {
     /// Call after `host::install`, so the finished bootstrap can tell the UI.
     pub fn start_bootstrap(&self) {
         self.start_background_bootstrap();
+    }
+
+    /// The folders plain search may show files from, read from the config
+    /// once and kept until [`forget_quick_files`](Self::forget_quick_files).
+    pub fn quick_files(&self) -> Arc<QuickFiles> {
+        if let Some(files) = self
+            .quick_files
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return Arc::clone(files);
+        }
+        let mut guard = self.quick_files.write().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(guard.get_or_insert_with(|| {
+            Arc::new(QuickFiles::from_config(&RuntimeConfig::load_cached()))
+        }))
+    }
+
+    /// The config changed: the next search reads the folders again.
+    pub fn forget_quick_files(&self) {
+        *self.quick_files.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     pub fn with_engine<T>(&self, f: impl FnOnce(&QueryEngine) -> T) -> T {
@@ -795,6 +822,7 @@ mod tests {
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
             watcher_control: Mutex::new(None),
+            quick_files: RwLock::new(None),
         };
         assert!(!state.request_index_refresh());
         assert!(state.full_refresh_pending.load(Ordering::Acquire));
