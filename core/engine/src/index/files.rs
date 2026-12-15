@@ -7,7 +7,8 @@ use crate::search::is_quick_root;
 use globset::{GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
 use look_indexing::{Candidate, CandidateKind};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::UNIX_EPOCH;
@@ -334,22 +335,15 @@ fn visit_entry(
     };
     let modified_at = modified_unix_s(Some(&metadata));
 
-    let found = |kind: CandidateKind, prefix: &str| {
-        let key = format!("{prefix}{}", candidate_id_path_component(path_str));
-        let mut candidate = Candidate::new(&key, kind.clone(), name, path_str);
-        candidate.subtitle = Some(kind.as_str().into());
-        candidate.fs_modified_at_unix_s = modified_at;
-        Found {
-            depth,
-            path: path_str.to_string(),
-            candidate,
-        }
+    let found = |is_dir: bool| Found {
+        depth,
+        path: path_str.to_string(),
+        candidate: walker_row(path_str, name, is_dir, modified_at),
     };
 
     if metadata.is_dir() {
         if !walk.folders.closed_at(depth) {
-            walk.folders
-                .offer(found(CandidateKind::Folder, FOLDER_CANDIDATE_ID_PREFIX));
+            walk.folders.offer(found(true));
         }
         if closed(depth + 1) {
             return WalkState::Skip;
@@ -370,11 +364,126 @@ fn visit_entry(
         }
 
         if !walk.files.closed_at(depth) {
-            walk.files
-                .offer(found(CandidateKind::File, FILE_CANDIDATE_ID_PREFIX));
+            walk.files.offer(found(false));
         }
     }
     WalkState::Continue
+}
+
+/// The row the walk makes for one entry. The watcher builds its rows here
+/// too, so a file it adds is the same row a later walk finds.
+fn walker_row(path: &str, name: &str, is_dir: bool, modified_at: Option<i64>) -> Candidate {
+    let (kind, prefix) = if is_dir {
+        (CandidateKind::Folder, FOLDER_CANDIDATE_ID_PREFIX)
+    } else {
+        (CandidateKind::File, FILE_CANDIDATE_ID_PREFIX)
+    };
+    let key = format!("{prefix}{}", candidate_id_path_component(path));
+    let mut candidate = Candidate::new(&key, kind.clone(), name, path);
+    candidate.subtitle = Some(kind.as_str().into());
+    candidate.fs_modified_at_unix_s = modified_at;
+    candidate
+}
+
+/// What some changed paths come to, as the walk would see them now.
+#[derive(Debug, Default)]
+pub struct FileChanges {
+    /// A row for each path that is there and that the walk would list.
+    pub rows: Vec<Candidate>,
+    /// Paths to forget along with every row under them: gone, or no longer
+    /// listed (renamed hidden, moved under an ignored folder).
+    pub gone: Vec<String>,
+    /// A folder came in with something inside it. Its row is in `rows`, but
+    /// only a walk lists what it holds.
+    pub needs_walk: bool,
+}
+
+impl FileChanges {
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.gone.is_empty()
+    }
+}
+
+/// Turns the paths a watcher reported into rows to write and paths to drop,
+/// by the walk's own rules: under a file root, no deeper than the scan depth,
+/// no hidden or skipped name on the way, not excluded, and for a file not
+/// ignored. Each path is looked at as it is now, so the kind of event
+/// doesn't matter. A path under no file root is left out. The limits are
+/// not counted: the next full walk settles those.
+pub fn file_changes(config: &RuntimeConfig, paths: &[PathBuf]) -> FileChanges {
+    let mut roots: Vec<&str> = config
+        .file_scan_roots
+        .iter()
+        .chain(&config.file_scan_extra_roots)
+        .map(String::as_str)
+        .filter(|root| !root.trim().is_empty())
+        .collect();
+    // The deepest root first, where roots nest.
+    roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
+    let ignored = build_ignored_matchers(&config.ignored_file_patterns);
+
+    let mut changes = FileChanges::default();
+    let mut seen = HashSet::new();
+    for path in paths {
+        if !seen.insert(path.as_path()) {
+            continue;
+        }
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        let Some((root, below)) = roots
+            .iter()
+            .find_map(|root| Some((*root, path.strip_prefix(root).ok()?)))
+        else {
+            continue;
+        };
+        let depth = below.components().count();
+        if depth == 0 || should_exclude_path(root, &config.file_exclude_paths) {
+            continue;
+        }
+        let names_listed = below.components().all(|part| {
+            part.as_os_str().to_str().is_some_and(|name| {
+                !name.starts_with('.') && !should_skip_dir(name, &config.skip_dir_names)
+            })
+        });
+        let listed = (names_listed
+            && depth <= config.file_scan_depth
+            && !should_exclude_path(path_str, &config.file_exclude_paths))
+        .then(|| std::fs::metadata(path).ok())
+        .flatten();
+        let name = below
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        match listed {
+            Some(metadata) if metadata.is_dir() => {
+                changes.rows.push(walker_row(
+                    path_str,
+                    name,
+                    true,
+                    modified_unix_s(Some(&metadata)),
+                ));
+                let has_inside = depth < config.file_scan_depth
+                    && std::fs::read_dir(path).is_ok_and(|mut inside| inside.next().is_some());
+                changes.needs_walk |= has_inside;
+            }
+            Some(metadata)
+                if metadata.is_file()
+                    && !ignored.iter().any(|(policy, glob_set)| {
+                        glob_set.is_match(&*policy.normalize_for_matching(path_str))
+                    }) =>
+            {
+                changes.rows.push(walker_row(
+                    path_str,
+                    name,
+                    false,
+                    modified_unix_s(Some(&metadata)),
+                ));
+            }
+            _ => changes.gone.push(path_str.to_string()),
+        }
+    }
+    changes
 }
 
 fn build_ignored_matchers(patterns: &[String]) -> IgnoredFileMatchers {
@@ -417,7 +526,9 @@ fn should_exclude_path(path: &str, file_exclude_paths: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{FOLDER_BUDGET_FACTOR, discover_local_files_and_folders, should_exclude_path};
+    use super::{
+        FOLDER_BUDGET_FACTOR, discover_local_files_and_folders, file_changes, should_exclude_path,
+    };
     use crate::config::RuntimeConfig;
     use crate::platform::paths::compile_ignore_matcher;
     use look_indexing::{Candidate, CandidateKind};
@@ -547,6 +658,70 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1024);
         discover_local_files_and_folders(&config, tx);
         rx.try_iter().collect()
+    }
+
+    #[test]
+    fn a_changed_path_becomes_the_row_the_walk_makes() {
+        let root = temp_path("file-changes");
+        std::fs::create_dir_all(root.join("full")).expect("should create folder");
+        std::fs::create_dir_all(root.join("empty")).expect("should create folder");
+        std::fs::create_dir_all(root.join("a/b/c/d")).expect("should create deep folders");
+        std::fs::write(root.join("notes.md"), "notes").expect("should write file");
+        std::fs::write(root.join("full/inside.txt"), "x").expect("should write file");
+        std::fs::write(root.join(".hidden"), "x").expect("should write file");
+        std::fs::write(root.join("debug.log"), "x").expect("should write file");
+        std::fs::write(root.join("a/b/c/d/deep.txt"), "x").expect("should write file");
+        let config = RuntimeConfig {
+            file_scan_roots: vec![root.to_string_lossy().into_owned()],
+            file_scan_depth: 4,
+            file_scan_limit: 100,
+            ignored_file_patterns: vec![root.join("*.log").to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let walked = discover_in(&root, 100);
+        let walked_row = |name: &str| {
+            walked
+                .iter()
+                .find(|row| row.title.as_ref() == name)
+                .cloned()
+                .expect("the walk lists it")
+        };
+
+        let changes = file_changes(
+            &config,
+            &[
+                root.join("notes.md"),
+                root.join("empty"),
+                root.join("notes.md"),
+                root.join(".hidden"),
+                root.join("debug.log"),
+                root.join("a/b/c/d/deep.txt"),
+                root.join("missing.txt"),
+                std::path::PathBuf::from("/somewhere/else.txt"),
+            ],
+        );
+        // Candidate has no PartialEq; its Debug shows every field.
+        let same = |rows: &[Candidate]| format!("{rows:?}");
+        assert_eq!(
+            same(&changes.rows),
+            same(&[walked_row("notes.md"), walked_row("empty")])
+        );
+        let gone = |name: &str| root.join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            changes.gone,
+            vec![
+                gone(".hidden"),
+                gone("debug.log"),
+                gone("a/b/c/d/deep.txt"),
+                gone("missing.txt"),
+            ]
+        );
+        assert!(!changes.needs_walk, "an empty folder lists nothing more");
+
+        let full = file_changes(&config, &[root.join("full")]);
+        assert_eq!(same(&full.rows), same(&[walked_row("full")]));
+        assert!(full.needs_walk, "only a walk lists what a folder holds");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

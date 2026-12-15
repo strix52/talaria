@@ -891,6 +891,58 @@ impl SqliteStore {
         Ok(removed)
     }
 
+    /// Deletes the rows at each of `paths` or anywhere under it whose id
+    /// starts with one of `prefixes`, with their usage. For the file watcher:
+    /// a folder that went takes every row the walk listed inside it. Either
+    /// separator counts, and ASCII case is ignored, as on Windows. Returns how
+    /// many rows went.
+    pub fn delete_rows_at_or_under(
+        &mut self,
+        paths: &[&str],
+        prefixes: &[&str],
+    ) -> StorageResult<usize> {
+        if paths.is_empty() || prefixes.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = prefixes
+            .iter()
+            .map(|p| format!("{}%", like_escape(p)))
+            .collect();
+        let id_clause = (0..ids.len())
+            .map(|i| format!("id LIKE ?{} ESCAPE '\\'", i + 4))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let rows = format!(
+            "SELECT id FROM candidates
+             WHERE (path LIKE ?1 ESCAPE '\\' OR path LIKE ?2 ESCAPE '\\' OR path LIKE ?3 ESCAPE '\\')
+               AND ({id_clause})"
+        );
+        let tx = self.write_tx()?;
+        let mut removed = 0;
+        for path in paths {
+            let at = like_escape(path.trim_end_matches(['/', '\\']));
+            if at.is_empty() {
+                continue;
+            }
+            let under_back = format!("{at}\\\\%");
+            let under_slash = format!("{at}/%");
+            let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&at, &under_back, &under_slash];
+            for id in &ids {
+                bindings.push(id);
+            }
+            tx.execute(
+                &format!("DELETE FROM usage_events WHERE candidate_id IN ({rows})"),
+                bindings.as_slice(),
+            )?;
+            removed += tx.execute(
+                &format!("DELETE FROM candidates WHERE id IN ({rows})"),
+                bindings.as_slice(),
+            )?;
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
     /// Deletes every candidate whose `id` starts with `prefix` and is NOT in `keep_ids`,
     /// along with its usage_events rows. Returned value is the number of candidate rows
     /// removed. Used by the UWP seed path (bridge/ffi/src/seed_api.rs) to age out apps
@@ -1584,6 +1636,45 @@ mod tests {
         assert_eq!(loaded[0].path.as_ref(), "/Applications/Test.app");
         assert_eq!(loaded[0].use_count, 0);
         assert_eq!(loaded[0].last_used_at_unix_s, None);
+    }
+
+    #[test]
+    fn a_path_that_went_takes_every_walked_row_under_it() {
+        let mut store = SqliteStore::open_in_memory().expect("open sqlite in memory");
+        store
+            .upsert_candidates(&[
+                candidate("folder:/r/Docs", "Docs", "/r/Docs"),
+                candidate("file:/r/Docs/a.txt", "a.txt", "/r/Docs/a.txt"),
+                candidate("file:/r/Docs/sub/b.txt", "b.txt", "/r/Docs/sub/b.txt"),
+                candidate("file:/r/Docs2/c.txt", "c.txt", "/r/Docs2/c.txt"),
+                candidate("app:docs", "Docs App", "/r/Docs/app"),
+                candidate("file:c:/u/docs/d.txt", "d.txt", "C:\\U\\Docs\\d.txt"),
+                candidate("file:/r/Docs_x", "Docs_x", "/r/Docs_x"),
+            ])
+            .expect("insert candidates");
+        store
+            .record_usage_event("file:/r/Docs/a.txt", "open")
+            .expect("record usage");
+
+        let removed = store
+            .delete_rows_at_or_under(&["/r/Docs/", "C:\\u\\docs"], &["file:", "folder:"])
+            .expect("delete rows");
+        assert_eq!(removed, 4);
+        let mut left: Vec<String> = store
+            .load_candidates(None)
+            .expect("load candidates")
+            .into_iter()
+            .map(|row| row.id.into_string())
+            .collect();
+        left.sort();
+        // A sibling that only shares the name's start stays, an `_` is not a
+        // wildcard, and a row that isn't the walk's stays its source's.
+        assert_eq!(left, ["app:docs", "file:/r/Docs2/c.txt", "file:/r/Docs_x"]);
+        let usage: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
+            .expect("count usage");
+        assert_eq!(usage, 0);
     }
 
     #[test]

@@ -106,7 +106,7 @@ pub(crate) fn is_quick_root(root: &str) -> bool {
 
 /// A file or folder the file walker found, as opposed to an app, a setting or
 /// a row a block declared.
-fn is_walker_row(candidate: &Candidate) -> bool {
+pub(crate) fn is_walker_row(candidate: &Candidate) -> bool {
     matches!(candidate.kind, CandidateKind::File | CandidateKind::Folder)
         && !QueryEngine::is_source_row(candidate)
 }

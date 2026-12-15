@@ -23,6 +23,7 @@ pub(crate) static SOURCES_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::ne
 
 pub use action::{ActionKind, LaunchAction};
 use config::RuntimeConfig;
+pub use index::{FileChanges, file_changes};
 /// Re-exported so a shell can validate a usage verb without depending on the
 /// indexing crate for one enum.
 pub use look_indexing::UsageAction;
@@ -541,6 +542,85 @@ impl QueryEngine {
         Ok(())
     }
 
+    /// Writes the watcher's changes to the store at `path`: no row left at
+    /// or under a path that went, and the rows listed now. A row that was
+    /// already there keeps its launch count.
+    pub fn store_file_changes(
+        path: impl AsRef<Path>,
+        changes: &FileChanges,
+    ) -> Result<(), StorageError> {
+        let mut store = SqliteStore::open(path)?;
+        if !changes.gone.is_empty() {
+            let gone: Vec<&str> = changes.gone.iter().map(String::as_str).collect();
+            store.delete_rows_at_or_under(
+                &gone,
+                &[CandidateIdKind::PREFIX_FILE, CandidateIdKind::PREFIX_FOLDER],
+            )?;
+        }
+        if !changes.rows.is_empty() {
+            store.upsert_candidates(&changes.rows)?;
+        }
+        Ok(())
+    }
+
+    /// The same changes in memory, so search has them without reading the
+    /// store again. Only the walk's own rows are touched: a declared row
+    /// whose path went stays its block's to drop.
+    pub fn apply_file_changes(&mut self, changes: &FileChanges) {
+        let mut index = 0;
+        while index < self.candidates.len() {
+            let candidate = &self.candidates[index].candidate;
+            let gone = search::is_walker_row(candidate)
+                && changes
+                    .gone
+                    .iter()
+                    .any(|path| platform::paths::path_is_same_or_child(&candidate.path, path));
+            if gone {
+                self.remove_candidate(index);
+            } else {
+                index += 1;
+            }
+        }
+        let no_blocks = HashMap::new();
+        for row in &changes.rows {
+            let mut row = row.clone();
+            match self
+                .candidates
+                .iter()
+                .position(|indexed| indexed.candidate.id == row.id)
+            {
+                Some(index) => {
+                    let old = &self.candidates[index].candidate;
+                    row.use_count = old.use_count;
+                    row.last_used_at_unix_s = old.last_used_at_unix_s;
+                    self.candidates[index] = IndexedCandidate::new(row, &no_blocks);
+                }
+                None => self.candidates.push(IndexedCandidate::new(row, &no_blocks)),
+            }
+        }
+    }
+
+    /// Takes out one candidate. The last one moves into its place, so the
+    /// maps that hold candidate indices follow it there.
+    fn remove_candidate(&mut self, index: usize) {
+        let last = (self.candidates.len() - 1) as u32;
+        self.candidates.swap_remove(index);
+        let index = index as u32;
+        self.arg_rows.retain(|_, row| *row != index);
+        for row in self.arg_rows.values_mut() {
+            if *row == last {
+                *row = index;
+            }
+        }
+        for picks in self.query_picks.values_mut() {
+            picks.remove(&index);
+            if let Some(pick) = picks.remove(&last) {
+                picks.insert(index, pick);
+            }
+        }
+        self.query_picks.retain(|_, picks| !picks.is_empty());
+    }
+
     pub fn build_web_search_url(query: &str, settings: SearchSettings) -> Option<String> {
         let normalized_query = query.trim();
         if !settings.web_search_enabled || normalized_query.is_empty() {
@@ -659,6 +739,121 @@ mod tests {
             title,
             "",
         )
+    }
+
+    fn walked(kind: CandidateKind, path: &str) -> Candidate {
+        let prefix = match kind {
+            CandidateKind::Folder => CandidateIdKind::PREFIX_FOLDER,
+            _ => CandidateIdKind::PREFIX_FILE,
+        };
+        let name = path.rsplit('/').next().unwrap_or(path);
+        Candidate::new(&format!("{prefix}{path}"), kind, name, path)
+    }
+
+    fn ids(engine: &QueryEngine) -> Vec<&str> {
+        let mut ids: Vec<&str> = engine
+            .candidates
+            .iter()
+            .map(|indexed| indexed.candidate.id.as_ref())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_folder_that_went_takes_its_rows_and_the_picks_follow_the_moved_row() {
+        let mut engine = QueryEngine::new(vec![
+            walked(CandidateKind::Folder, "/r/Docs"),
+            walked(CandidateKind::File, "/r/Docs/plan.txt"),
+            walked(CandidateKind::File, "/r/Docs2/report.txt"),
+            Candidate::new("app:docs", CandidateKind::App, "Docs App", "/r/Docs/app"),
+            walked(CandidateKind::File, "/r/budget.txt"),
+        ]);
+        // The last row moves into a freed slot: its remembered pick must too.
+        engine.record_query_pick_in_memory("budget", "file:/r/budget.txt", 100);
+
+        engine.apply_file_changes(&FileChanges {
+            gone: vec!["/r/Docs".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            ids(&engine),
+            ["app:docs", "file:/r/Docs2/report.txt", "file:/r/budget.txt"]
+        );
+        let boosts = engine.pick_boosts("budget", 100);
+        let picked: Vec<&str> = boosts
+            .keys()
+            .map(|&index| engine.candidates[index as usize].candidate.id.as_ref())
+            .collect();
+        assert_eq!(picked, ["file:/r/budget.txt"]);
+        assert_eq!(engine.search("budget", 5)[0].id, "file:/r/budget.txt");
+    }
+
+    #[test]
+    fn a_row_the_watcher_lists_again_keeps_its_launches() {
+        let mut used = walked(CandidateKind::File, "/r/plan.txt");
+        used.use_count = 7;
+        used.last_used_at_unix_s = Some(42);
+        let mut engine = QueryEngine::new(vec![used]);
+        let mut seen_again = walked(CandidateKind::File, "/r/plan.txt");
+        seen_again.fs_modified_at_unix_s = Some(9);
+
+        engine.apply_file_changes(&FileChanges {
+            rows: vec![seen_again, walked(CandidateKind::File, "/r/new.txt")],
+            ..Default::default()
+        });
+        assert_eq!(ids(&engine), ["file:/r/new.txt", "file:/r/plan.txt"]);
+        let plan = &engine.candidates[0].candidate;
+        assert_eq!(
+            (
+                plan.use_count,
+                plan.last_used_at_unix_s,
+                plan.fs_modified_at_unix_s
+            ),
+            (7, Some(42), Some(9))
+        );
+        assert_eq!(engine.search("new", 5)[0].id, "file:/r/new.txt");
+    }
+
+    #[test]
+    fn the_watchers_changes_reach_the_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "look-file-changes-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let db = dir.join("index.db");
+        let mut store = SqliteStore::open(&db).expect("open store");
+        let mut used = walked(CandidateKind::File, "/r/plan.txt");
+        used.use_count = 3;
+        store
+            .upsert_candidates(&[used, walked(CandidateKind::File, "/r/Old/a.txt")])
+            .expect("seed store");
+        drop(store);
+
+        QueryEngine::store_file_changes(
+            &db,
+            &FileChanges {
+                rows: vec![
+                    walked(CandidateKind::File, "/r/plan.txt"),
+                    walked(CandidateKind::File, "/r/new.txt"),
+                ],
+                gone: vec!["/r/Old".into()],
+                needs_walk: false,
+            },
+        )
+        .expect("store changes");
+        let engine = QueryEngine::from_sqlite(&db).expect("read store");
+        assert_eq!(ids(&engine), ["file:/r/new.txt", "file:/r/plan.txt"]);
+        let plan = engine
+            .candidates
+            .iter()
+            .find(|indexed| indexed.candidate.id.as_ref() == "file:/r/plan.txt")
+            .expect("plan stays");
+        assert_eq!(plan.candidate.use_count, 3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `scope` is declared in a TOML the test environment has no business
