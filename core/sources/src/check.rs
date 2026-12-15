@@ -330,8 +330,17 @@ fn drive_rooted(word: &str) -> bool {
 }
 
 /// Shell builtins and keywords. Some are also on `PATH` and some never are, but
-/// either way the shell answers them itself, so looking is pointless.
+/// either way the shell answers them itself, so looking is pointless. Steps run
+/// in `cmd.exe`, whose internal commands (`start`, `dir`, `copy`) are no file
+/// on any PC and are spelt in any case; the POSIX words stay for steps written
+/// for a POSIX shell.
 fn builtin(word: &str) -> bool {
+    const CMD_INTERNALS: &[&str] = &[
+        "assoc", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+        "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+        "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+        "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+    ];
     const BUILTINS: &[&str] = &[
         "!", ".", ":", "[", "[[", "]]", "alias", "break", "case", "cd", "command", "continue",
         "declare", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit", "export",
@@ -340,7 +349,8 @@ fn builtin(word: &str) -> bool {
         "time", "trap", "true", "type", "ulimit", "umask", "unset", "until", "wait", "while",
     ];
 
-    BUILTINS.contains(&word)
+    let lower = word.to_ascii_lowercase();
+    BUILTINS.contains(&word) || CMD_INTERNALS.contains(&lower.as_str())
 }
 
 /// Commands whose path argument is one they bring into being or take away.
@@ -1027,6 +1037,19 @@ mod tests {
             r#"
             [say]
             do = ["printf hello", "cd /tmp", "true"]
+            "#,
+            &home.0,
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_cmd_internal_command_is_not_a_missing_program() {
+        let home = TempDir::new("cmd-internal");
+        let found = checked(
+            r#"
+            [say]
+            do = ["start \"\" https://example.com", "dir C:/", "Echo hello", "copy a b", "mklink /J a b"]
             "#,
             &home.0,
         );
