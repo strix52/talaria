@@ -46,7 +46,6 @@ mod update;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
 
 use gpui::{
     App, AppContext, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
@@ -95,8 +94,6 @@ pub enum Command {
 
 /// The control socket's prefix for a `talaria <mode>` query.
 const LAUNCH_COMMAND: &str = "launch ";
-/// Long enough for the closed window's renderer to be dropped.
-const TRIM_AFTER_HIDE: Duration = Duration::from_secs(1);
 
 /// `LOOK_PACE_PROBE=1`: a measurement instance. Logs a timestamp per frame
 /// and the search timings for tools/pace.sh, and keeps off the hotkey.
@@ -257,20 +254,12 @@ fn open(shell: &Shell, cx: &mut App) {
     // The config is read at start and on reload, never here, as on macOS;
     // the files may have changed since the last summon.
     fonts::ensure_family(cx, &theme::get().font_family);
-    host::probe_screen(cx);
     state().request_index_refresh();
     let for_launcher = shell.clone();
     if let Some(screen_h) = host::screen_height(cx) {
-        theme::fit_window(screen_h, host::screen_width());
+        theme::fit_window(screen_h);
     }
-    // Bare X11 cannot show the split window's unused part as nothing, so
-    // the window is the panel itself there.
-    let window_size = if host::opaque() {
-        theme::get().frame_size()
-    } else {
-        size(px(theme::window_w()), px(theme::window_h()))
-    };
-    host::fitted(window_size);
+    let window_size = size(px(theme::window_w()), px(theme::window_h()));
     let bounds = host::bounds(window_size, cx);
     if let Some(kept) = cx.windows().first().copied().filter(|_| host::KEEP_WINDOW) {
         let reused = kept.update(cx, |_, window, cx| {
@@ -389,16 +378,6 @@ pub(crate) fn hide(cx: &mut App) -> bool {
     query_retention::mark_hidden_now();
     bgimage::drop_base();
     shell_visible(cx, false);
-    let executor = cx.background_executor().clone();
-    executor
-        .spawn({
-            let executor = executor.clone();
-            async move {
-                executor.timer(TRIM_AFTER_HIDE).await;
-                host::trim_heap();
-            }
-        })
-        .detach();
     true
 }
 
@@ -594,7 +573,6 @@ fn apply(command: Command, cx: &mut App) {
 
 fn main() {
     host::set_app_id();
-    host::tune_heap();
     host::attach_console();
     crash::install_panic_hook();
 
@@ -669,8 +647,6 @@ fn main() {
             // Hiding the launcher closes its only window; the process stays.
             cx.set_quit_mode(QuitMode::Explicit);
             cx.set_global(shell.clone());
-            // Pins the X11 scale while gpui's screen size is still current.
-            host::probe_screen(cx);
             cx.spawn(async move |cx| {
                 while let Ok(command) = rx.recv().await {
                     cx.update(|cx| apply(command, cx));

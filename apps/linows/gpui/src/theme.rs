@@ -18,17 +18,16 @@ pub const FONT_SIZE_DEFAULT: f32 = 14.0;
 /// Starts at the 1440p rung, the size before the first fit.
 static WINDOW_SIZE: RwLock<(f32, f32)> = RwLock::new((816.0, 528.0));
 
-/// Scale the panel for the current screen and cap its width to fit.
-pub fn fit_window(screen_h: f32, screen_w: Option<f32>) {
-    let size = scaled_size(screen_h, screen_w);
+/// Scale the panel for the current screen.
+pub fn fit_window(screen_h: f32) {
+    let size = scaled_size(screen_h);
     *WINDOW_SIZE.write().unwrap_or_else(|p| p.into_inner()) = size;
 }
 
-fn scaled_size(screen_h: f32, screen_w: Option<f32>) -> (f32, f32) {
+fn scaled_size(screen_h: f32) -> (f32, f32) {
     let ratio = geometry::screen_ratio(screen_h.round() as u32, 1.0);
-    let width = (geometry::BASE_W * ratio).round() as f32;
     (
-        screen_w.map_or(width, |w| width.min(w.floor())),
+        (geometry::BASE_W * ratio).round() as f32,
         (geometry::BASE_H * ratio).round() as f32,
     )
 }
@@ -700,14 +699,6 @@ impl Theme {
         over(self.control_fill, self.tint)
     }
 
-    /// Behind everything where nothing composites the window: the tint, solid.
-    pub fn backdrop(&self) -> Rgba {
-        Rgba {
-            alpha: 1.0,
-            ..self.tint
-        }
-    }
-
     /// A card's shadows: the glass edge inside it, and a drop shadow under
     /// it. The drop shadow is off under a compositor blur: any shadow pixel
     /// in a gap would be frosted with it (shadow or blur, not both).
@@ -830,12 +821,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_panel_scales_and_respects_the_screen_width() {
-        assert_eq!(scaled_size(1080.0, None), (680.0, 440.0));
-        assert_eq!(scaled_size(1080.0, Some(1920.0)), (680.0, 440.0));
-        assert_eq!(scaled_size(1440.0, Some(2560.0)), (816.0, 528.0));
-        assert_eq!(scaled_size(1024.0, Some(640.0)), (640.0, 440.0));
-        assert_eq!(scaled_size(1920.0, Some(1080.0)), (884.0, 572.0));
+    fn the_panel_scales_with_the_screen() {
+        assert_eq!(scaled_size(1080.0), (680.0, 440.0));
+        assert_eq!(scaled_size(1440.0), (816.0, 528.0));
+        assert_eq!(scaled_size(1920.0), (884.0, 572.0));
     }
 
     fn theme(pairs: &[(&str, &str)]) -> Theme {

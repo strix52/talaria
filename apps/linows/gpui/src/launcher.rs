@@ -373,8 +373,6 @@ impl Launcher {
                 input.set_text(&retained.query, cx);
                 input.select_all(cx);
             });
-        } else if home_lists() {
-            self.search(cx);
         }
     }
 
@@ -436,7 +434,7 @@ impl Launcher {
         let (mode, _) = Mode::of(&query);
         self.mode = mode;
         self.close_menu();
-        if home && !home_lists() {
+        if home {
             self.set_rows(Vec::new());
             self.selected = 0;
             cx.notify();
@@ -2040,7 +2038,6 @@ impl Launcher {
             .font_family(th.font_family.clone())
             .text_size(px(th.font_size))
             .text_color(th.text)
-            .when(classic(), |root| root.bg(th.backdrop()))
             .track_focus(&focus_handle)
             .capture_key_down(cx.listener(Self::drop_stale_repeat))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2053,18 +2050,11 @@ impl Launcher {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .when(!classic(), |el| el.m(px(theme::CONTENT_PADDING)))
+                    .m(px(theme::CONTENT_PADDING))
                     .flex()
                     .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
                     .child(
-                        div()
-                            .map(|el| {
-                                if classic() {
-                                    panel(el, th, 0.0)
-                                } else {
-                                    card(el, th, radius)
-                                }
-                            })
+                        card(div(), th, radius)
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
@@ -2445,7 +2435,6 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = theme::get();
         let frame = th.frame_size();
-        crate::host::fit(window, frame, cx);
         // Rasterize icons at the current window scale.
         let scale = window.scale_factor();
         self.icons.update(cx, |icons, _| icons.set_scale(scale));
@@ -2499,10 +2488,9 @@ impl Launcher {
             return self.command_screen(&th, cx).into_any_element();
         }
         // Gap 0 with a query: the classic framed panel. The resting home
-        // keeps the frosted bar in both modes. Without a compositor neither
-        // floats nor rests: always the panel.
-        let seated = classic() || (!th.floating() && !home);
-        let below = if home && !home_lists() {
+        // keeps the frosted bar in both modes.
+        let seated = !th.floating() && !home;
+        let below = if home {
             div().into_any_element()
         } else {
             self.results(seated, &th, cx).into_any_element()
@@ -2540,18 +2528,15 @@ impl Launcher {
         let radius = th.tile_radius();
         let body = div().size_full().flex().flex_col().map(|body| {
             if seated {
-                // Classic, the panel is the window: no inset, square corners
-                // (`--corner-radius: 0` until a compositor).
-                let edge = if classic() { 0.0 } else { radius };
                 body.child(
                     div()
                         .flex_1()
                         .min_h_0()
-                        .when(!classic(), |el| el.m(px(theme::CONTENT_PADDING)))
+                        .m(px(theme::CONTENT_PADDING))
                         .flex()
                         .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
                         .child(
-                            panel(div(), &th, edge)
+                            panel(div(), &th, radius)
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
@@ -2579,7 +2564,6 @@ impl Launcher {
             .font_family(th.font_family.clone())
             .text_size(px(th.font_size))
             .text_color(th.text)
-            .when(classic(), |root| root.bg(th.backdrop()))
             .track_focus(&focus_handle)
             .capture_key_down(cx.listener(Self::drop_stale_repeat))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2598,19 +2582,6 @@ impl Launcher {
             )
             .into_any_element()
     }
-}
-
-/// No compositor (bare X11): nothing blends a transparent pixel, so the
-/// classic framed panel is drawn, flush with the window, in every state.
-fn classic() -> bool {
-    crate::host::opaque()
-}
-
-/// Whether the empty query lists the index under the bar. The bar resting
-/// alone needs real transparency; without a compositor the framed panel stays
-/// and the empty query is searched.
-fn home_lists() -> bool {
-    classic()
 }
 
 /// Add `name` to `app_exclude_names` and reload. `Ok(false)` when it was
