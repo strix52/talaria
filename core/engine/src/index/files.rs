@@ -814,10 +814,23 @@ mod tests {
         // The six at the top, then the first four one level down by path.
         let top = first.iter().filter(|path| path.contains("top")).count();
         assert_eq!(top, 6, "{first:?}");
-        assert!(
-            first.iter().all(|path| !path.contains("deeper")),
-            "{first:?}"
-        );
+        let mut deeper: Vec<String> = first
+            .iter()
+            .filter(|path| !path.contains("top"))
+            .cloned()
+            .collect();
+        deeper.sort();
+        let mut expected: Vec<String> = ["m0", "m1", "m10", "m11"]
+            .iter()
+            .map(|name| {
+                root.join("f0")
+                    .join(format!("{name}.txt"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(deeper, expected);
 
         let _ = std::fs::remove_dir_all(&root);
     }
