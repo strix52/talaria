@@ -2,7 +2,8 @@
 //! folders, the inline calculator and the URL rows, in the order the
 //! launcher displays them. Runs off the UI thread because search reads SQLite.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use linows_backend::{calc, files, search, weburl};
 
@@ -24,6 +25,26 @@ fn quick_folders() -> &'static [(String, String)] {
             .map(|f| (f.title, f.path))
             .collect()
     })
+}
+
+/// The ticket of the newest search asked for.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+/// Held by the one search running. A search costs a few ms and cannot be
+/// stopped once it starts, so at a short typing debounce overlapping ones
+/// would only queue up on SQLite and the CPU.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// A place in line for a search; asking for one makes every older ticket
+/// stale.
+pub fn ticket() -> u64 {
+    NEWEST.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// [`run`], one search at a time. A search whose ticket went stale while it
+/// waited for its turn returns `None` without running: a newer one answers.
+pub fn run_newest(ticket: u64, query: &str) -> Option<Vec<Row>> {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+    (NEWEST.load(Ordering::SeqCst) == ticket).then(|| run(query))
 }
 
 pub fn run(query: &str) -> Vec<Row> {
@@ -101,4 +122,16 @@ fn plain(query: &str) -> Vec<Row> {
         rows.insert(0, Row::calc(trimmed, answer));
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_that_went_stale_before_its_turn_never_runs() {
+        let older = ticket();
+        let _newer = ticket();
+        assert!(run_newest(older, "anything").is_none());
+    }
 }

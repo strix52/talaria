@@ -80,9 +80,9 @@ enum Performed {
     Failed(String),
     Done,
 }
-/// A search takes a few ms and a stale answer is dropped by version, so a
-/// longer wait only shows up as typing lag. Two keys that land together
-/// still share one search.
+/// A search takes a few ms, runs one at a time, and one that is stale by its
+/// turn never starts (see `query::run_newest`), so a longer wait only shows
+/// up as typing lag. Two keys that land together still share one search.
 const DEBOUNCE: Duration = Duration::from_millis(10);
 /// A row's picture, or the glyph that stands in for it.
 const EMPTY_STATE_H: f32 = 200.0;
@@ -448,6 +448,8 @@ impl Launcher {
         // From an empty list there is nothing to spare by waiting.
         let debounce = !self.rows.is_empty();
         self.searching = true;
+        // Taken now, so a key typed during the debounce already makes it stale.
+        let ticket = query::ticket();
         self._search = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(DEBOUNCE).await;
@@ -456,7 +458,7 @@ impl Launcher {
             let rows = bg::blocking(move || {
                 let query = typed;
                 let started = std::time::Instant::now();
-                let rows = query::run(&query);
+                let rows = query::run_newest(ticket, &query)?;
                 if crate::probe_wanted() {
                     eprintln!(
                         "search {:.1} ms rows={} query={query:?}",
@@ -464,10 +466,14 @@ impl Launcher {
                         rows.len()
                     );
                 }
-                rows
+                Some(rows)
             })
             .get()
             .await;
+            // Stale before its turn: the newer search fills the list.
+            let Some(rows) = rows else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.version != version {
                     return;
