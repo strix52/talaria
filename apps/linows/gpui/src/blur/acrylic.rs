@@ -7,16 +7,19 @@
 //! Windows Composition takes effects as Direct2D effect descriptions. Win2D
 //! is the usual source of those; this module describes the four it needs.
 
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Foundation::{IPropertyValue, PropertyValue, Size};
+use windows::Foundation::{IPropertyValue, PropertyValue, Size, TypedEventHandler};
 use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
 };
 use windows::UI::Composition::{
-    CompositionBrush, CompositionEffectSourceParameter, CompositionGraphicsDevice,
-    CompositionStretch, CompositionSurfaceBrush, Compositor,
+    CompositionBrush, CompositionDrawingSurface, CompositionEffectSourceParameter,
+    CompositionGraphicsDevice, CompositionStretch, CompositionSurfaceBrush, Compositor,
+    RenderingDeviceReplacedEventArgs,
 };
 use windows::Win32::Foundation::{E_BOUNDS, E_INVALIDARG, HMODULE, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -36,7 +39,7 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Composition::{
-    ICompositionDrawingSurfaceInterop, ICompositorInterop,
+    ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop, ICompositorInterop,
 };
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
@@ -239,17 +242,54 @@ fn d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     device.ok_or_else(|| E_INVALIDARG.into())
 }
 
-/// The noise tile as a brush, drawn once. The graphics device is kept with
-/// it: the surface lives on it.
+fn any_d3d_device() -> Result<ID3D11Device> {
+    d3d_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| d3d_device(D3D_DRIVER_TYPE_WARP))
+}
+
+/// Draws the grain into `surface` with `d3d`, the device it lives on.
+fn draw(d3d: &ID3D11Device, surface: &CompositionDrawingSurface) -> Result<()> {
+    let interop = surface.cast::<ICompositionDrawingSurfaceInterop>()?;
+    let mut offset = POINT::default();
+    let texture: ID3D11Texture2D = unsafe { interop.BeginDraw(None, &mut offset)? };
+    let (left, top) = (offset.x as u32, offset.y as u32);
+    let area = D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right: left + NOISE_SIDE,
+        bottom: top + NOISE_SIDE,
+        back: 1,
+    };
+    let pixels = noise_pixels();
+    unsafe {
+        d3d.GetImmediateContext()?.UpdateSubresource(
+            &texture,
+            0,
+            Some(&area),
+            pixels.as_ptr().cast(),
+            NOISE_SIDE * 4,
+            0,
+        );
+        interop.EndDraw()
+    }
+}
+
+/// The noise tile as a brush. The surface's pixels live on the GPU, so a
+/// driver update, a GPU reset or a sleep can drop them: [`Noise::heal`]
+/// notices that and draws the tile again.
 pub struct Noise {
-    _device: CompositionGraphicsDevice,
+    d3d: ID3D11Device,
+    device: CompositionGraphicsDevice,
+    surface: CompositionDrawingSurface,
     brush: CompositionSurfaceBrush,
+    /// Set when Composition reports a new rendering device.
+    replaced: Arc<AtomicBool>,
+    token: i64,
 }
 
 impl Noise {
     pub fn new(compositor: &Compositor) -> Result<Self> {
-        let d3d =
-            d3d_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| d3d_device(D3D_DRIVER_TYPE_WARP))?;
+        let d3d = any_d3d_device()?;
         let device = unsafe {
             compositor
                 .cast::<ICompositorInterop>()?
@@ -264,36 +304,57 @@ impl Noise {
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             DirectXAlphaMode::Premultiplied,
         )?;
-        let interop = surface.cast::<ICompositionDrawingSurfaceInterop>()?;
-        let mut offset = POINT::default();
-        let texture: ID3D11Texture2D = unsafe { interop.BeginDraw(None, &mut offset)? };
-        let (left, top) = (offset.x as u32, offset.y as u32);
-        let area = D3D11_BOX {
-            left,
-            top,
-            front: 0,
-            right: left + NOISE_SIDE,
-            bottom: top + NOISE_SIDE,
-            back: 1,
-        };
-        let pixels = noise_pixels();
-        unsafe {
-            d3d.GetImmediateContext()?.UpdateSubresource(
-                &texture,
-                0,
-                Some(&area),
-                pixels.as_ptr().cast(),
-                NOISE_SIDE * 4,
-                0,
-            );
-            interop.EndDraw()?;
-        }
+        draw(&d3d, &surface)?;
+        let replaced = Arc::new(AtomicBool::new(false));
+        let flag = replaced.clone();
+        let token = device.RenderingDeviceReplaced(&TypedEventHandler::<
+            CompositionGraphicsDevice,
+            RenderingDeviceReplacedEventArgs,
+        >::new(move |_, _| {
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        }))?;
         let brush = compositor.CreateSurfaceBrushWithSurface(&surface)?;
         brush.SetStretch(CompositionStretch::None)?;
         Ok(Self {
-            _device: device,
+            d3d,
+            device,
+            surface,
             brush,
+            replaced,
+            token,
         })
+    }
+
+    /// Call from each frame that commits the cards. When the GPU device was
+    /// lost, hands Composition a new one; when the device was replaced, by
+    /// that or by Windows, draws the grain again. Costs one device query
+    /// otherwise.
+    pub fn heal(&mut self) -> Result<()> {
+        if unsafe { self.d3d.GetDeviceRemovedReason() }.is_err() {
+            let d3d = any_d3d_device()?;
+            unsafe {
+                self.device
+                    .cast::<ICompositionGraphicsDeviceInterop>()?
+                    .SetRenderingDevice(&d3d)?;
+            }
+            self.d3d = d3d;
+            self.replaced.store(true, Ordering::Relaxed);
+        }
+        if self.replaced.swap(false, Ordering::Relaxed)
+            && let Err(err) = draw(&self.d3d, &self.surface)
+        {
+            // Try again next frame.
+            self.replaced.store(true, Ordering::Relaxed);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Noise {
+    fn drop(&mut self) {
+        let _ = self.device.RemoveRenderingDeviceReplaced(self.token);
     }
 }
 

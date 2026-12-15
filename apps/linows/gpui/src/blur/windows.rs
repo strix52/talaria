@@ -213,9 +213,15 @@ impl Layer {
         Ok(Card { visual, shape })
     }
 
-    /// Tones the recipe to a new tint: the theme changed. Kept as it was if
-    /// the new brush fails, since the theme was resolved for a working one.
+    /// Redraws the grain if the GPU lost it, then tones the recipe to a new
+    /// tint: the theme changed. Kept as it was if the new brush fails, since
+    /// the theme was resolved for a working one.
     fn retint(&mut self, tint: [f32; 3]) -> Result<()> {
+        if let Some(noise) = &mut self.noise
+            && let Err(err) = noise.heal()
+        {
+            eprintln!("frost: grain: {err}");
+        }
         if !self.acrylic || tint == self.tint {
             return Ok(());
         }
