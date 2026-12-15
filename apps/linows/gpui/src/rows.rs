@@ -89,25 +89,59 @@ fn kind_label(kind: &str) -> &str {
     }
 }
 
-/// The last three components of the row's parent directory, as on macOS
-/// (`LauncherRowView.pathInfo`). Its own name is already the title; where it
-/// lives is what tells ten `main.go` rows apart.
+/// Where a row lives, as Windows writes it: the last three folders of its
+/// parent, with backslashes, starting from the user's folder when it is
+/// inside it (`Downloads`, not `.../Users/ayush/Downloads`). Its own name is
+/// already the title; where it lives is what tells ten `main.go` rows apart.
 pub fn path_info(path: &str) -> String {
-    let parent = match path.rfind(['/', '\\']) {
-        Some(at) => &path[..at],
-        None => "",
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    path_info_in(
+        path,
+        HOME.get_or_init(linows_backend::files::get_home_dir)
+            .as_deref(),
+    )
+}
+
+const SHOWN_PARENTS: usize = 3;
+
+fn path_info_in(path: &str, home: Option<&str>) -> String {
+    let split = |p: &str| -> Vec<String> {
+        p.split(['/', '\\'])
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
+            .collect()
     };
-    let components: Vec<&str> = parent
-        .split(['/', '\\'])
-        .filter(|c| !c.is_empty())
-        .collect();
-    let tail = components[components.len().saturating_sub(3)..].join("/");
-    if tail.is_empty() {
-        "/".to_string()
-    } else if components.len() > 3 {
-        format!(".../{tail}")
+    let mut parent = split(path);
+    parent.pop();
+    let home = home.map(split).filter(|home| !home.is_empty());
+    let inside = home.as_ref().filter(|home| {
+        parent.len() >= home.len()
+            && home
+                .iter()
+                .zip(&parent)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    });
+    let (shown, root) = match inside {
+        // Directly in the user's folder: its name, as Explorer shows it.
+        Some(home) if parent.len() == home.len() => {
+            return parent.last().cloned().unwrap_or_default();
+        }
+        Some(home) => (parent[home.len()..].to_vec(), false),
+        None => (parent, true),
+    };
+    if shown.is_empty() {
+        return "\\".to_string();
+    }
+    let cut = shown.len().saturating_sub(SHOWN_PARENTS);
+    let tail = shown[cut..].join("\\");
+    if cut > 0 {
+        format!("…\\{tail}")
+    } else if root && !tail.contains(':') {
+        format!("\\{tail}")
+    } else if root && shown.len() == 1 {
+        format!("{tail}\\")
     } else {
-        format!("/{tail}")
+        tail
     }
 }
 
@@ -466,9 +500,25 @@ mod tests {
 
     #[test]
     fn path_info_keeps_the_last_three_parents() {
-        assert_eq!(path_info("/home/k/src/look/main.go"), ".../k/src/look");
-        assert_eq!(path_info("/home/k/a.txt"), "/home/k");
-        assert_eq!(path_info("/a.txt"), "/");
+        let home = Some("C:\\Users\\ayush");
+        let info = |path: &str| path_info_in(path, home);
+        assert_eq!(info("C:\\Users\\ayush\\Downloads\\a.pdf"), "Downloads");
+        assert_eq!(info("c:/users/ayush/Desktop/x/y/z/a.txt"), "…\\x\\y\\z");
+        assert_eq!(info("C:\\Users\\ayush\\a.txt"), "ayush");
+        assert_eq!(
+            info("C:\\Program Files\\Git\\git.exe"),
+            "C:\\Program Files\\Git"
+        );
+        assert_eq!(info("C:\\a.txt"), "C:\\");
+        assert_eq!(
+            info("D:\\one\\two\\three\\four\\f.txt"),
+            "…\\two\\three\\four"
+        );
+        assert_eq!(
+            path_info_in("/home/k/src/look/main.go", None),
+            "…\\k\\src\\look"
+        );
+        assert_eq!(path_info_in("/a.txt", None), "\\");
     }
 
     fn row(title: &str, kind: &str, score: i64) -> Row {

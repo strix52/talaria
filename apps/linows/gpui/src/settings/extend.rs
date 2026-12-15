@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, ElementId, FontWeight, Rgba, SharedString, Stateful, div, px, svg};
+use gpui::{Context, Div, ElementId, Rgba, SharedString, Stateful, div, px, svg};
 use linows_backend::look_engine::config_path;
 use linows_backend::look_engine::sources::{InstalledBlock, Inventory, Reported};
 use linows_backend::look_sources;
@@ -325,7 +325,6 @@ impl Settings {
             .child(
                 div()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(th.text)
                     .child(title),
             )
@@ -473,7 +472,6 @@ pub(super) fn pill(
         // The settings buttons' size and weight: a step smaller loses the
         // stem of a narrow glyph between pixels.
         .text_size(px(th.font_size - 2.0))
-        .font_weight(FontWeight::SEMIBOLD)
         .text_color(tint.unwrap_or(th.accent))
         .cursor_pointer()
         .hover(|s| s.bg(th.panel_fill))

@@ -1,7 +1,7 @@
 //! Work off the UI thread, answered back into an entity. The backend blocks
-//! on D-Bus, SQLite, `/proc` and the clipboard, so every call to it goes
-//! through here; the clipboard in particular would deadlock on the main
-//! loop, which has to answer the ownership request the write makes.
+//! on SQLite, the network, the shell and the clipboard, so every call to it
+//! goes through here; the clipboard in particular waits while another app
+//! holds it open.
 
 use gpui::Context;
 

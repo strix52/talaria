@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, Entity, FocusHandle, FontWeight, Pixels, Point, ScrollHandle,
-    SharedString, deferred, div, px, relative,
+    AnyElement, Context, Div, Entity, FocusHandle, Pixels, Point, ScrollHandle, SharedString,
+    deferred, div, px, relative,
 };
 use linows_backend::config::{self, ConfigUpdate};
 use linows_backend::look_engine::bar_slot::{self, BarSlot};
@@ -71,6 +71,7 @@ const SETTINGS_BLUR_KEY: &str = "settings_blur_multiplier";
 const SETTINGS_BLUR_DEFAULT: f32 = 1.0;
 
 const THEMES: &[Option_] = &[
+    (theme::DEFAULT_THEME, "Glass"),
     ("catppuccin", "Catppuccin"),
     ("tokyo-night", "Tokyo Night"),
     ("rose-pine", "Rose Pine"),
@@ -99,18 +100,33 @@ const BAR_SCRIPT_COMMAND_MAX_W: f32 = 320.0;
 const BAR_SCRIPT_PENDING: &str = "Runs when the launcher opens";
 const BAR_SCRIPT_SILENT: &str = "Printed nothing";
 const BAR_SCRIPT_COPIED: &str = "Script output copied";
+/// Every style keeps the text readable: none goes below the theme's own
+/// floor. "Acrylic" was a thinner tint, not Windows' Acrylic layer, and over
+/// a white desktop it dropped text to 3:1 and less; its saved spellings now
+/// read as Mica, raised to the floor (see `theme::RETIRED_BLUR_STYLES`).
 const BLUR_STYLES: &[Option_] = &[
     ("high_contrast", "Mica"),
-    ("balanced", "Acrylic"),
-    ("soft", "Acrylic (Soft)"),
+    ("dense", "Mica (Denser)"),
+    ("solid", "Mica (Solid)"),
 ];
 const BLUR_STYLE_HINTS: [&str; 3] = [
-    "Windows 11 native blur",
-    "Translucent with blur",
-    "Lightest acrylic",
+    "The thinnest glass your theme's text reads on",
+    "Less of the desktop shows through",
+    "No desktop shows through",
 ];
-/// The blur opacity each style brings along.
-const BLUR_STYLE_OPACITY: [f32; 3] = [0.95, 0.8, 0.6];
+/// What each style does to Blur Opacity: the theme's floor, a step above it,
+/// or none of the desktop.
+#[derive(Clone, Copy)]
+enum StyleOpacity {
+    Floor,
+    AboveFloor(f32),
+    Fixed(f32),
+}
+const BLUR_STYLE_OPACITY: [StyleOpacity; 3] = [
+    StyleOpacity::Floor,
+    StyleOpacity::AboveFloor(0.15),
+    StyleOpacity::Fixed(1.0),
+];
 const BLUR_STYLE_DEFAULT: usize = 0;
 
 /// A switch's config spelling.
@@ -143,6 +159,8 @@ pub(super) enum Slot {
     TintOpacity,
     FontOpacity,
     BorderOpacity,
+    /// The theme's Blur Opacity in effect, its own default when unset.
+    BlurOpacity,
 }
 
 impl Slot {
@@ -217,7 +235,12 @@ static TINT: [Slider; 4] = [
         Slot::TintOpacity,
     ),
 ];
-static BLUR_OPACITY: Slider = unit(BLUR_OPACITY_KEY, "Blur Opacity", 0.95, Slot::Plain);
+static BLUR_OPACITY: Slider = unit(
+    BLUR_OPACITY_KEY,
+    "Blur Opacity",
+    theme::DEFAULT_BLUR_OPACITY,
+    Slot::BlurOpacity,
+);
 static SETTINGS_BLUR: Slider = Slider {
     key: SETTINGS_BLUR_KEY,
     label: "Settings Blur",
@@ -729,6 +752,7 @@ impl Settings {
             Slot::TintOpacity => preset.opacities.map_or(spec.default, |o| o[0]),
             Slot::FontOpacity => preset.opacities.map_or(spec.default, |o| o[1]),
             Slot::BorderOpacity => preset.opacities.map_or(spec.default, |o| o[2]),
+            Slot::BlurOpacity => return Theme::from_entries(&self.entries).blur_opacity,
             Slot::Plain => spec.default,
         };
         self.number(spec.key, fallback)
@@ -832,9 +856,20 @@ impl Settings {
             .position(|(value, _)| *value == style)
             .unwrap_or(BLUR_STYLE_DEFAULT);
         self.set(BLUR_STYLE_KEY, style);
+        // The floor is the theme's default Blur Opacity: what it reads with
+        // nothing saved.
+        self.set(BLUR_OPACITY_KEY, "");
+        let floor = Theme::from_entries(&self.entries).blur_opacity;
+        let value = match BLUR_STYLE_OPACITY[at] {
+            StyleOpacity::Floor => None,
+            StyleOpacity::AboveFloor(step) => Some((floor + step).min(1.0)),
+            StyleOpacity::Fixed(value) => Some(value.max(floor)),
+        };
         self.set(
             BLUR_OPACITY_KEY,
-            format_value(BLUR_STYLE_OPACITY[at], BLUR_OPACITY.decimals),
+            value
+                .map(|value| format_value(value, BLUR_OPACITY.decimals))
+                .unwrap_or_default(),
         );
         self.apply(cx);
     }
@@ -1109,7 +1144,6 @@ impl Settings {
                 .bg(if m.ok { th.success } else { th.danger })
                 .text_color(th.on_accent)
                 .text_size(px(th.font_size - 1.0))
-                .font_weight(FontWeight::SEMIBOLD)
                 .child(m.text)
         });
         div()
@@ -1143,7 +1177,6 @@ impl Settings {
                     .flex()
                     .justify_center()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     // The control fill: the panel fill reads as the card itself.
                     .map(|el| {

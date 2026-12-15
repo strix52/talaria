@@ -55,7 +55,7 @@ impl Unready {
         let Self { key, value, .. } = self;
         match self.reason {
             Reason::MissingPath => format!("`{key}` points at {value}, which is not there"),
-            Reason::Unreadable => format!("`{key}` points at {value}, which Look may not read"),
+            Reason::Unreadable => format!("`{key}` points at {value}, which Talaria may not read"),
             Reason::MissingProgram => format!("`{key}` needs {value}, which is not installed"),
             Reason::ForeignHome => {
                 format!("`{key}` points at {value}, which is another machine's home folder")
@@ -212,7 +212,7 @@ fn check_command(command: &str, key: &'static str, home: &Path, found: &mut Foun
 
 /// One intent: a command, plus the `||` fallbacks written for it. A fallback is
 /// there precisely because the first choice is not on every machine, so
-/// `xdg-open x || open x` is missing nothing until both are.
+/// `code x || notepad x` is missing nothing until both are.
 fn check_alternatives(group: &[Segment], key: &'static str, home: &Path, found: &mut Found) {
     let mut missing = Found::new();
     let mut runs = false;
@@ -330,8 +330,17 @@ fn drive_rooted(word: &str) -> bool {
 }
 
 /// Shell builtins and keywords. Some are also on `PATH` and some never are, but
-/// either way the shell answers them itself, so looking is pointless.
+/// either way the shell answers them itself, so looking is pointless. Steps run
+/// in `cmd.exe`, whose internal commands (`start`, `dir`, `copy`) are no file
+/// on any PC and are spelt in any case; the POSIX words stay for steps written
+/// for a POSIX shell.
 fn builtin(word: &str) -> bool {
+    const CMD_INTERNALS: &[&str] = &[
+        "assoc", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+        "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+        "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+        "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+    ];
     const BUILTINS: &[&str] = &[
         "!", ".", ":", "[", "[[", "]]", "alias", "break", "case", "cd", "command", "continue",
         "declare", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit", "export",
@@ -340,7 +349,8 @@ fn builtin(word: &str) -> bool {
         "time", "trap", "true", "type", "ulimit", "umask", "unset", "until", "wait", "while",
     ];
 
-    BUILTINS.contains(&word)
+    let lower = word.to_ascii_lowercase();
+    BUILTINS.contains(&word) || CMD_INTERNALS.contains(&lower.as_str())
 }
 
 /// Commands whose path argument is one they bring into being or take away.
@@ -660,9 +670,9 @@ mod tests {
 
     #[test]
     fn each_segment_of_a_chain_contributes_its_program() {
-        let found = segments("mkdir -p ~/a && open -g x; ls | wc -l");
+        let found = segments("mkdir ~/a && explorer x; dir | findstr a");
         let programs: Vec<&str> = found.iter().map(|one| one.words[0].as_str()).collect();
-        assert_eq!(programs, ["mkdir", "open", "ls", "wc"]);
+        assert_eq!(programs, ["mkdir", "explorer", "dir", "findstr"]);
         assert!(found.iter().all(|one| !one.alternative), "{found:?}");
     }
 
@@ -678,15 +688,14 @@ mod tests {
 
     #[test]
     fn a_heredoc_body_is_not_read_as_more_commands() {
-        let found =
-            segments("osascript <<'APPLESCRIPT'\ntell application \"Mail\" to quit\nAPPLESCRIPT\n");
+        let found = segments("python <<'PY'\nprint(\"Mail\")\nPY\n");
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].words, ["osascript"]);
+        assert_eq!(found[0].words, ["python"]);
     }
 
     #[test]
     fn a_fallback_is_marked_as_one_and_a_pipe_is_not() {
-        let found = segments("xdg-open x || open x | cat");
+        let found = segments("code x || notepad x | more");
         let marks: Vec<bool> = found.iter().map(|one| one.alternative).collect();
         assert_eq!(marks, [false, true, false]);
     }
@@ -914,8 +923,7 @@ mod tests {
 
     #[test]
     fn a_bare_program_name_can_be_probed_without_a_block() {
-        let shell = if cfg!(windows) { "cmd" } else { "sh" };
-        assert!(installed(shell));
+        assert!(installed("cmd"));
         assert!(!installed("look-no-such-program"));
     }
 
@@ -932,7 +940,7 @@ mod tests {
     fn a_fallback_survives_a_newline_between_it_and_the_bar() {
         // Multi-line TOML makes this layout easy to write, and the newline
         // used to clear the marker the `||` had just set.
-        let found = segments("xdg-open x ||\n  open x");
+        let found = segments("code x ||\n  notepad x");
         assert_eq!(
             found.iter().map(|one| one.alternative).collect::<Vec<_>>(),
             [false, true]
@@ -1029,6 +1037,19 @@ mod tests {
             r#"
             [say]
             do = ["printf hello", "cd /tmp", "true"]
+            "#,
+            &home.0,
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_cmd_internal_command_is_not_a_missing_program() {
+        let home = TempDir::new("cmd-internal");
+        let found = checked(
+            r#"
+            [say]
+            do = ["start \"\" https://example.com", "dir C:/", "Echo hello", "copy a b", "mklink /J a b"]
             "#,
             &home.0,
         );

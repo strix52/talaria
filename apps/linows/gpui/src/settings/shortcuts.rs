@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, px, svg};
+use gpui::{AnyElement, Context, Div, SharedString, div, px, svg};
 use linows_backend::config::ConfigUpdate;
 use linows_backend::hotkey::{self, LauncherHotkeyState};
 use linows_backend::look_engine::hotkey::{HotkeyCheck, LAUNCHER_HOTKEY_CONFIG_KEY};
@@ -49,7 +49,7 @@ const MODIFIER_KEYS: [&str; 6] = [
 
 static TIPS: Hint = Hint::new(&[
     Piece::Key("Tips: t\"word", "web EN/VI/JA translation"),
-    Piece::Key("/kill", "force quit apps"),
+    Piece::Key(":kill", "force quit apps"),
 ]);
 
 #[derive(Clone, Default)]
@@ -270,7 +270,7 @@ impl Settings {
         KeyOutcome::Consumed
     }
 
-    /// The pinned app chord is set by its modifiers alone. Super+digit is the compositor's.
+    /// The pinned app chord is set by its modifiers alone. Win+digit belongs to the Windows taskbar.
     pub fn record_modifiers(&mut self, m: gpui::Modifiers, cx: &mut Context<Launcher>) {
         let Some(id) = self
             .recorder
@@ -422,7 +422,6 @@ impl Settings {
         let notice = (unsaved > 0).then(|| {
             div()
                 .py(px(NOTICE_PADDING_Y))
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(th.accent)
                 .text_size(px(th.font_size - 1.0))
                 .child(format!(

@@ -82,9 +82,9 @@ Twelve `.crdownload` progress writes, then one final rename to `big.iso`.
 - Every `.crdownload` event is filtered; only the final rename triggers a fire.
 - **13 → 1 refresh, 225 → 16 ms CPU** (~14× less).
 
-### 2.3 apt-install-burst (50 `.desktop` writes in 400 ms)
+### 2.3 installer-burst (50 Start menu shortcuts in 400 ms)
 
-A package install rewriting half of `/usr/share/applications` in one burst.
+An installer dropping a pile of shortcuts into the Start menu in one burst.
 
 ```
   policy   received   filtered   fires   cool-skip   cpu_ms
@@ -129,7 +129,7 @@ Five hundred writes into `node_modules`. The watcher used to receive every one o
 
 From `real_fs_stress`. A live `notify::RecommendedWatcher` watches a tempdir; a separate producer thread does real `fs::write` / `fs::rename` / `fs::remove` on the same tempdir for 30 seconds. The watcher runs the same decision logic as `state.rs` (debounce, cooldown, noise filter, scope split). The engine points at a throwaway DB and a throwaway `LOOK_CONFIG_PATH`, so the user's live index is never touched.
 
-Producer mix per 30 s run: ~10 legit file saves, ~30 vim-swap dances (noisy), ~15 `.crdownload` writes (noisy), ~3 final renames, ~6 deep-tree writes under `node_modules/foo/` (should never reach the watcher), ~5 apps `.desktop` writes.
+Producer mix per 30 s run: ~10 legit file saves, ~30 vim-swap dances (noisy), ~15 `.crdownload` writes (noisy), ~3 final renames, ~6 deep-tree writes under `node_modules/foo/` (should never reach the watcher), ~5 apps shortcut writes.
 
 ```
 events received from notify        211

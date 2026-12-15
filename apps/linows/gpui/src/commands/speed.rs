@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    ClipboardItem, Context, Div, FocusHandle, FontWeight, Keystroke, PathBuilder, Rgba, Task,
-    canvas, div, point, prelude::*, px, relative, svg,
+    ClipboardItem, Context, Div, FocusHandle, Keystroke, PathBuilder, Rgba, Task, canvas, div,
+    point, prelude::*, px, relative, svg,
 };
 use linows_backend::netspeed::{self, Cancellation, Phase};
 
@@ -270,7 +270,6 @@ fn metric(label: &str, (value, unit): (String, &str), size: f32, th: &Theme) -> 
         .child(
             div()
                 .font_family(th.mono_family.clone())
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(size))
                 .text_color(th.text)
                 .whitespace_nowrap()

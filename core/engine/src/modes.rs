@@ -5,33 +5,12 @@
 //! mode is adding a row; a shell that needs a `match` over mode names has
 //! bypassed this table.
 
-/// Kept as a field to preserve the mode listing format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platforms {
-    All,
-}
-
-impl Platforms {
-    pub fn note(self) -> Option<&'static str> {
-        match self {
-            Platforms::All => None,
-        }
-    }
-
-    pub fn available_here(self) -> bool {
-        match self {
-            Platforms::All => true,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Mode {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
     /// Text placed in the input. A term is appended to it verbatim.
     pub prefix: &'static str,
-    pub platforms: Platforms,
     /// One line, for `--list-modes`.
     pub about: &'static str,
 }
@@ -49,63 +28,54 @@ pub const MODES: &[Mode] = &[
         name: "apps",
         aliases: &["app"],
         prefix: "a\"",
-        platforms: Platforms::All,
         about: "applications only",
     },
     Mode {
         name: "files",
         aliases: &["file"],
         prefix: "f\"",
-        platforms: Platforms::All,
         about: "files only",
     },
     Mode {
         name: "folders",
         aliases: &["folder", "dirs"],
         prefix: "d\"",
-        platforms: Platforms::All,
         about: "folders only",
     },
     Mode {
         name: "recent",
         aliases: &[],
         prefix: "rc\"",
-        platforms: Platforms::All,
         about: "recent files and folders, newest first",
     },
     Mode {
         name: "regex",
         aliases: &["re"],
         prefix: "r\"",
-        platforms: Platforms::All,
         about: "regex search",
     },
     Mode {
         name: "calc",
         aliases: &["calculator"],
         prefix: ":calc ",
-        platforms: Platforms::All,
         about: "calculator panel",
     },
     Mode {
         name: "speed",
         aliases: &[],
         prefix: ":speed ",
-        platforms: Platforms::All,
         about: "network speed test",
     },
     Mode {
         name: "shell",
         aliases: &[],
         prefix: ":shell ",
-        platforms: Platforms::All,
         about: "shell command",
     },
     Mode {
         name: "sys",
         aliases: &[],
         prefix: ":sys ",
-        platforms: Platforms::All,
         about: "system info",
     },
 ];
@@ -115,7 +85,7 @@ pub const MODES: &[Mode] = &[
 /// follows the wallpaper) and want it applied immediately.
 pub const RELOAD_CONFIG_COMMAND: &str = "reload-config";
 const RELOAD_CONFIG_FLAG: &str = "--reload-config";
-const RELOAD_CONFIG_ABOUT: &str = "re-read the config in the running Look, no window";
+const RELOAD_CONFIG_ABOUT: &str = "re-read the config in the running Talaria, no window";
 const COMMANDS_HEADING: &str = "commands:";
 
 /// The single resolution point: an unmatched name is where a future fallback
@@ -158,15 +128,7 @@ pub fn list_text() -> String {
         } else {
             format!(" ({})", mode.aliases.join(", "))
         };
-        let note = mode
-            .platforms
-            .note()
-            .map(|note| format!(" [{note}]"))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "{:<width$}  {}{aliases}{note}\n",
-            mode.name, mode.about
-        ));
+        out.push_str(&format!("{:<width$}  {}{aliases}\n", mode.name, mode.about));
     }
     out.push_str(&format!(
         "\n{COMMANDS_HEADING}\n{:<width$}  {RELOAD_CONFIG_ABOUT}\n",
@@ -174,6 +136,10 @@ pub fn list_text() -> String {
     ));
     out
 }
+
+/// What the JSON listing's `platforms` said for every mode before the field
+/// left the code.
+const LIST_PLATFORMS: &str = "all";
 
 /// For tooling, so a picker or shell completion never hardcodes the list.
 pub fn list_json() -> String {
@@ -185,9 +151,9 @@ pub fn list_json() -> String {
                 "aliases": mode.aliases,
                 "prefix": mode.prefix,
                 "about": mode.about,
-                "platforms": match mode.platforms {
-                    Platforms::All => "all",
-                },
+                // Every mode runs on the one platform this build has, so the
+                // field is fixed; it stays so tools reading it keep working.
+                "platforms": LIST_PLATFORMS,
             })
         })
         .collect();
@@ -209,8 +175,6 @@ pub enum Launch {
     /// Named a mode and got it wrong. An error because they were specific,
     /// unlike a bare word that just means "open".
     UnknownMode(String),
-    /// A real mode this platform does not have.
-    UnavailableMode(String),
 }
 
 /// Arguments after the program name. Precedence: `reload-config`, a bare mode
@@ -236,7 +200,7 @@ where
     if let Some(first) = args.first()
         && let Some(mode) = resolve(first)
     {
-        return launch(mode, first, &args[1..]);
+        return launch(mode, &args[1..]);
     }
 
     // `--` ends the options, for a term that starts with a hyphen.
@@ -287,7 +251,7 @@ where
 
     if let Some(name) = mode_name {
         return match resolve(&name) {
-            Some(mode) => launch(mode, &name, &positionals),
+            Some(mode) => launch(mode, &positionals),
             None => Launch::UnknownMode(name),
         };
     }
@@ -303,12 +267,8 @@ where
     Launch::Normal
 }
 
-/// A resolved mode only opens where it exists. Saying so beats opening a search
-/// for `>` on a machine that has no AI session.
-fn launch(mode: &Mode, name: &str, term: &[String]) -> Launch {
-    if !mode.platforms.available_here() {
-        return Launch::UnavailableMode(name.to_string());
-    }
+/// A resolved mode opens as its prefix followed by the term.
+fn launch(mode: &Mode, term: &[String]) -> Launch {
     Launch::Query {
         text: mode.query(&term.join(" ")),
     }
@@ -476,13 +436,6 @@ mod tests {
         }
     }
 
-    /// The table is the platform's own answer, so a row and its shell have to
-    /// agree: `rc"` is in linows' prefix menu and parsed in shared Rust.
-    #[test]
-    fn platform_columns_match_the_shells() {
-        assert_eq!(resolve("recent").unwrap().platforms, Platforms::All);
-    }
-
     #[test]
     fn reload_config_is_its_own_launch_not_a_search() {
         assert_eq!(parse(&["reload-config"]), Launch::ReloadConfig);
@@ -534,9 +487,8 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&list_json()).expect("should be valid JSON");
 
-        assert_eq!(
-            parsed.as_array().expect("should be an array").len(),
-            MODES.len()
-        );
+        let rows = parsed.as_array().expect("should be an array");
+        assert_eq!(rows.len(), MODES.len());
+        assert!(rows.iter().all(|row| row["platforms"] == LIST_PLATFORMS));
     }
 }

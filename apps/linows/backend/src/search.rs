@@ -46,7 +46,10 @@ pub fn search(state: &AppState, query: &str, limit: u32) -> SearchPayload {
         limit.min(MAX_SEARCH_LIMIT)
     } as usize;
 
-    let scored = state.with_engine(|engine| engine.search_scored(query, max));
+    // Kept until a save or reload drops it, so the Settings switch applies
+    // without a restart and a keystroke does not walk the config.
+    let files = state.quick_files();
+    let scored = state.with_engine(|engine| engine.search_quick(query, max, &files));
 
     let results: Vec<SearchResult> = scored
         .into_iter()
@@ -148,6 +151,7 @@ pub fn reload_config(
     // so the next bootstrap picks up their edits.
     RuntimeConfig::invalidate_cache();
     crate::config::invalidate_cache();
+    state.forget_quick_files();
     rebind();
     crate::connectors::start(state);
     // Before the index pass, never after: the pass reads the rows these blocks

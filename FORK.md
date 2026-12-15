@@ -54,7 +54,22 @@ too; take only the Windows parts of a commit.
 
 - Notes pad (`:note`)
 - Power commands (`:lock`, `:sleep`, `:hibernate`, `:signout`, `:restart`, `:shutdown`)
+- Bundled OpenMono Kinky mono font, under the SIL Open Font License
+- Apps-first quick search: plain search lists apps, shortcuts, settings and
+  commands first, then at most 3 files, only from Desktop and Downloads. Settings
+  > Advanced > Files in quick search (`quick_search_files`) turns those files
+  off. `:files <name>` searches every indexed file.
 
 ## Planned
 
 - Talaria brand assets
+
+## Later
+
+Ideas kept for after the current work. Neither is being built.
+
+- Whole-disk search through [Everything](https://www.voidtools.com/), beyond the
+  indexed folders `:files` covers. It would only ever be reached through a
+  command, typed with a leading `:`, and never appears in quick search.
+- A liquid-glass lens: a card edge that bends what is behind it, beyond the
+  current frost, tint, rim and highlight.

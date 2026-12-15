@@ -644,7 +644,7 @@ impl Element for SearchField {
                 point(bounds.left() + left, bounds.top()),
                 size(right - left, line_height),
             ))
-            .background(theme::hsla_of(th.selection_fill))
+            .background(theme::hsla_of(th.text_selection()))
         });
 
         let focused = input.focus_handle.is_focused(window);

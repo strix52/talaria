@@ -11,7 +11,7 @@ use crate::theme::Theme;
 
 pub const ID: &str = "shell";
 const PLACEHOLDER: &str = "Type shell command...";
-const SELECTED: &str = "Selected /shell";
+const SELECTED: &str = "Selected :shell";
 const RUNNING: &str = "Running...";
 
 #[derive(Default)]

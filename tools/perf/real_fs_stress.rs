@@ -241,15 +241,11 @@ fn main() {
                     let _ = fs::write(deep.join(format!("pkg-{tick}.js")), "x");
                 }
 
-                // Every ~6 s: write a `.desktop` into `apps_root` (legit, apps).
+                // Every ~6 s: write a shortcut into `apps_root` (legit, apps).
+                // Its bytes don't matter: the watcher sees the name.
                 if tick.is_multiple_of(60) {
-                    let app = apps_root.join(format!("fake-{tick}.desktop"));
-                    let _ = fs::write(
-                        &app,
-                        format!(
-                            "[Desktop Entry]\nType=Application\nName=Fake{tick}\nExec=/bin/true\n"
-                        ),
-                    );
+                    let app = apps_root.join(format!("Fake {tick}.lnk"));
+                    let _ = fs::write(&app, format!("fake shortcut {tick}"));
                 }
 
                 if started.elapsed().as_secs() >= RUN_SECS {
@@ -357,10 +353,7 @@ fn is_noisy_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    if matches!(
-        name,
-        ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".directory"
-    ) {
+    if matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini") {
         return true;
     }
     if name.starts_with("~$") || name.starts_with(".~") || name.starts_with(".#") {

@@ -100,26 +100,9 @@ pub fn screen_height(cx: &App) -> Option<f32> {
         .map(|d| f32::from(d.bounds().size.height))
 }
 
-pub fn screen_width() -> Option<f32> {
-    None
-}
-
 pub fn bounds(size: Size<Pixels>, cx: &App) -> Bounds<Pixels> {
     Bounds::centered(None, size, cx)
 }
-
-/// The frame sits inside the split window; nothing to fit.
-pub fn fitted(_: Size<Pixels>) {}
-
-pub fn fit(_: &mut Window, _: Size<Pixels>, _: &App) {}
-
-/// DWM always composites, and `bounds` centres on the primary monitor.
-pub fn probe_screen(_: &App) {}
-
-/// The Windows heap decommits on its own.
-pub fn trim_heap() {}
-
-pub fn tune_heap() {}
 
 const STD_HANDLES: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
 
@@ -174,10 +157,6 @@ pub fn detach_console() {
             }
         }
     }
-}
-
-pub fn opaque() -> bool {
-    false
 }
 
 pub fn kind() -> WindowKind {

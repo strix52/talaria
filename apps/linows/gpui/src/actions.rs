@@ -8,7 +8,7 @@
 //! targets join this list. Any row at all can carry an action a `do` block
 //! declared with `applies`, whatever produced the row.
 
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{Context, Div, SharedString, div, prelude::*, px};
 use linows_backend::sources::{self, RowArgs};
 use linows_backend::tools;
 
@@ -440,7 +440,6 @@ impl Menu {
                         .flex_1()
                         .min_w_0()
                         .text_size(px(th.font_size - 1.0))
-                        .when(focused, |el| el.font_weight(FontWeight::SEMIBOLD))
                         .truncate()
                         .child(item.title.clone()),
                 )
@@ -481,7 +480,7 @@ mod tests {
     fn block_ids_come_out_of_source_rows() {
         assert_eq!(block_id_of("src:branches:main"), Some("branches"));
         assert_eq!(block_id_of("src:branches:|a|main"), Some("branches"));
-        assert_eq!(block_id_of("app:/x.desktop"), None);
+        assert_eq!(block_id_of("app:C:/x.lnk"), None);
         assert_eq!(block_id_of("src::x"), None);
     }
 
@@ -504,10 +503,6 @@ mod tests {
         assert!(launches_new_instance(&row(
             "app",
             "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
-        )));
-        assert!(launches_new_instance(&row(
-            "app",
-            "/usr/share/applications/firefox.desktop"
         )));
         assert!(!launches_new_instance(&row("file", "C:/tools/Build.CMD")));
         assert!(!launches_new_instance(&row("folder", "C:/tools")));

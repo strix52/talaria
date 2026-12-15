@@ -1,11 +1,11 @@
 //! Version and update status, the macOS `AppUpdateStatusView`: shown at the
 //! foot of Settings > Advanced as About and under the help screen's title,
 //! one state for both. The check runs in the backend off the UI thread;
-//! Windows installer builds get an Update button, package installs are
-//! told where the command is.
+//! installer builds get an Update button, Scoop installs are given the
+//! command to run.
 
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, Stateful, div, px};
+use gpui::{ClipboardItem, Context, Div, SharedString, Stateful, div, px};
 use linows_backend::update::{self, Check, Release};
 use linows_backend::{files, launch};
 
@@ -180,7 +180,6 @@ impl Update {
             .child(
                 div()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(Self::version_label()),
             )
             .children(self.quiet_status().map(|s| muted(s, th)))
@@ -235,7 +234,6 @@ impl Update {
             .child(
                 div()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("Update available: Talaria {}", release.version)),
             )
             .when(self.self_updates(), |el| {

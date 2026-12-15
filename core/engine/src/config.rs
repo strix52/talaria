@@ -24,6 +24,8 @@ pub const FILE_SCAN_LIMIT_MIN: usize = 500;
 pub const FILE_SCAN_LIMIT_MAX: usize = 50_000;
 pub const FILE_EXCLUDE_PATHS: [&str; 0] = [];
 pub const LAZY_INDEXING_ENABLED: bool = true;
+/// Whether plain search may show a few files from Desktop and Downloads.
+pub const QUICK_SEARCH_FILES_KEY: &str = "quick_search_files";
 
 pub const SCORE_TITLE_CONTAINS: i64 = 1200;
 pub const SCORE_SUBTITLE_CONTAINS: i64 = 900;
@@ -56,21 +58,17 @@ pub const QUERY_SETTINGS_HINTS: [&str; 7] = [
     "bluetooth",
     "privacy",
     "sound",
-    // macOS 26 folded the Screen Saver pane into Wallpaper, so "screen saver"
-    // no longer matches any pane title and only the aliases can carry it.
+    // Windows keeps the screen saver under Lock screen, with no page of its
+    // own, so the word only lifts settings rows.
     "screensaver",
 ];
 
-pub const SKIP_DIR_NAMES: [&str; 18] = [
+pub const SKIP_DIR_NAMES: [&str; 14] = [
     "node_modules",
     "target",
     "build",
     "dist",
-    "library",
-    "applications",
     "old firefox data",
-    "deriveddata",
-    "pods",
     "vendor",
     "out",
     "coverage",
@@ -100,6 +98,9 @@ pub struct RuntimeConfig {
     pub skip_dir_names: Vec<String>,
     pub ignored_file_patterns: Vec<String>,
     pub lazy_indexing_enabled: bool,
+    /// [`QUICK_SEARCH_FILES_KEY`]: off, plain search shows no files at all;
+    /// `:files` still searches every one.
+    pub quick_search_files: bool,
     pub localized_app_names: bool,
     pub launcher_hotkey: LauncherHotkey,
     pub search_aliases: HashMap<String, Vec<String>>,
@@ -133,6 +134,7 @@ impl Default for RuntimeConfig {
                 .collect(),
             ignored_file_patterns: Vec::new(),
             lazy_indexing_enabled: LAZY_INDEXING_ENABLED,
+            quick_search_files: true,
             localized_app_names: false,
             launcher_hotkey: LauncherHotkey::default(),
             search_aliases: default_search_aliases(),
@@ -406,6 +408,11 @@ impl RuntimeConfig {
                         }
                     }
                 }
+                QUICK_SEARCH_FILES_KEY => {
+                    if let Some(parsed) = parse_bool(value) {
+                        self.quick_search_files = parsed;
+                    }
+                }
                 "localized_app_names" => {
                     if let Some(parsed) = parse_bool(value) {
                         self.localized_app_names = parsed;
@@ -586,11 +593,15 @@ ignored_patterns_sample=\n\
 # ignored_patterns_temp=~/Downloads/*.tmp|~/Downloads/**/*.part\n\
 \n\
 lazy_indexing_enabled=true\n\
+# Plain search lists apps and shortcuts first, then at most 3 files from\n\
+# Desktop and Downloads. false shows no files there; :files <name> searches\n\
+# every indexed file either way.\n\
+quick_search_files=true\n\
 # Reserved for older configuration files. Windows names are indexed as provided.\n\
 localized_app_names=false\n\
-skip_dir_names=node_modules,target,build,dist,library,applications,old firefox data,deriveddata,pods,vendor,out,coverage,tmp,cache,venv\n\
+skip_dir_names=node_modules,target,build,dist,old firefox data,vendor,out,coverage,tmp,cache,venv\n\
 \n\
-# How long the main query survives while Look is hidden, in seconds. 0 clears\n\
+# How long the main query survives while Talaria is hidden, in seconds. 0 clears\n\
 # it on every hide; a negative value keeps it indefinitely.\n\
 query_retention_seconds=5\n\
 \n\
@@ -618,18 +629,18 @@ file_manager=\n\
 \
 # Search aliases (apps + System Settings). Format: alias_<keyword>=Term1|Term2|Term3\n\
 # Entries that do not exist on this PC do not match.\n\
-alias_note=Notion|Obsidian|Notes|Apple Notes|Bear|Logseq|OneNote|Microsoft OneNote|Sticky Notes|Joplin\n\
-alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Xcode|Zed|Visual Studio|Notepad++|Sublime Text\n\
-alias_term=Terminal|iTerm|iTerm2|Ghostty|WezTerm|Alacritty|Kitty|Warp|Windows Terminal|PowerShell|Command Prompt|wsl\n\
-alias_chat=Slack|Discord|Telegram|Messages|Microsoft Teams|Teams|WhatsApp|Signal|Zoom\n\
+alias_note=Notion|Obsidian|Notes|Logseq|OneNote|Microsoft OneNote|Sticky Notes|Joplin\n\
+alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Zed|Visual Studio|Notepad++|Sublime Text\n\
+alias_term=Terminal|Ghostty|WezTerm|Alacritty|Warp|Windows Terminal|PowerShell|Command Prompt|wsl\n\
+alias_chat=Slack|Discord|Telegram|Microsoft Teams|Teams|WhatsApp|Signal|Zoom\n\
 alias_music=Spotify|Apple Music|Music|YouTube Music|VLC|Windows Media Player|foobar2000\n\
-alias_brow=Safari|Arc|Google Chrome|Chrome|Firefox|Brave|Microsoft Edge|Edge|Brave Browser|Vivaldi|Opera\n"
+alias_brow=Arc|Google Chrome|Chrome|Firefox|Brave|Microsoft Edge|Edge|Brave Browser|Vivaldi|Opera\n"
     )
 }
 
 fn launcher_hotkey_config_section() -> String {
     format!(
-        "# Global shortcut that shows and hides Look: modifiers (win, ctrl, alt, shift) plus one key\n\
+        "# Global shortcut that shows and hides Talaria: modifiers (win, ctrl, alt, shift) plus one key\n\
 # (a letter, digit, space, enter, tab, esc, f1-f20, or a symbol like `), or none\n\
 # to bind `talaria --toggle` elsewhere. Examples: ctrl+space, alt+shift+space, f13.\n\
 {LAUNCHER_HOTKEY_CONFIG_KEY}={}\n\
@@ -653,8 +664,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
             "notion",
             "obsidian",
             "notes",
-            "apple notes",
-            "bear",
             "logseq",
             "onenote",
             "microsoft onenote",
@@ -676,7 +685,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
             "pycharm",
             "webstorm",
             "neovim",
-            "xcode",
             "zed",
             "visual studio",
             "notepad++",
@@ -690,12 +698,9 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
         "term".to_string(),
         vec![
             "terminal",
-            "iterm",
-            "iterm2",
             "ghostty",
             "wezterm",
             "alacritty",
-            "kitty",
             "warp",
             "windows terminal",
             "powershell",
@@ -712,7 +717,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
             "slack",
             "discord",
             "telegram",
-            "messages",
             "microsoft teams",
             "teams",
             "whatsapp",
@@ -741,7 +745,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
     aliases.insert(
         "brow".to_string(),
         vec![
-            "safari",
             "arc",
             "google chrome",
             "chrome",
@@ -1668,16 +1671,42 @@ mod tests {
     #[test]
     fn default_config_contents_include_alias_entries() {
         let contents = default_config_contents();
-        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Apple Notes|Bear|Logseq"));
+        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Logseq|OneNote"));
         assert!(contents
-            .contains("alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Xcode|Zed"));
+            .contains("alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Zed"));
         assert!(
             contents
-                .contains("alias_term=Terminal|iTerm|iTerm2|Ghostty|WezTerm|Alacritty|Kitty|Warp")
+                .contains("alias_term=Terminal|Ghostty|WezTerm|Alacritty|Warp|Windows Terminal")
         );
-        assert!(contents.contains("alias_chat=Slack|Discord|Telegram|Messages"));
+        assert!(contents.contains("alias_chat=Slack|Discord|Telegram|Microsoft Teams"));
         assert!(contents.contains("alias_music=Spotify|Apple Music|Music"));
-        assert!(contents.contains("alias_brow=Safari|Arc|Google Chrome|Chrome|Firefox|Brave"));
+        assert!(contents.contains("alias_brow=Arc|Google Chrome|Chrome|Firefox|Brave"));
+    }
+
+    #[test]
+    fn default_aliases_name_no_macos_only_apps() {
+        let contents = default_config_contents();
+        let defaults = default_search_aliases();
+        for mac in [
+            "Apple Notes",
+            "Bear",
+            "Xcode",
+            "iTerm",
+            "Kitty",
+            "Messages",
+            "Safari",
+        ] {
+            let term = mac.to_lowercase();
+            assert!(
+                !contents.lines().any(|line| line.starts_with("alias_")
+                    && line.split(['=', '|']).any(|name| name == mac)),
+                "{mac} in the config template"
+            );
+            assert!(
+                defaults.values().all(|names| !names.contains(&term)),
+                "{mac} in the built-in aliases"
+            );
+        }
     }
 
     #[test]
@@ -1787,7 +1816,7 @@ mod tests {
 
         assert!(contents.contains("app_scan_depth=9"));
         assert!(contents.contains("app_scan_roots=/Applications\n"));
-        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Apple Notes|Bear|Logseq"));
+        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Logseq|OneNote"));
         assert!(contents.contains("query_retention_seconds=5"));
         assert_eq!(
             contents.matches("app_scan_depth=").count(),

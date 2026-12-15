@@ -2,7 +2,7 @@
 //! `LauncherHelpScreenView`.
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FocusHandle, FontWeight, ScrollHandle, SharedString, div, px};
+use gpui::{Context, Div, FocusHandle, ScrollHandle, SharedString, div, px};
 
 use crate::commands::KeyOutcome;
 use crate::launcher::Launcher;
@@ -137,7 +137,6 @@ impl Help {
             .child(
                 div()
                     .text_size(px(th.font_size + TITLE_SIZE_STEP))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(TITLE),
             )
             .child(

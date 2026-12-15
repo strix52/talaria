@@ -37,7 +37,7 @@ pub fn install_panic_hook() {
 }
 
 /// Report a fatal failure that never reaches the panic hook. A window that
-/// will not open (no layer-shell compositor, no usable GPU) returns an error
+/// will not open (no usable GPU, a failed DirectX device) returns an error
 /// rather than panicking, which would otherwise leave the app running as an
 /// invisible no-show - the same failure this module guards against for panics.
 /// Logs the message and, on the main thread, shows the native dialog.

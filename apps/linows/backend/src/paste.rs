@@ -29,16 +29,12 @@ pub fn paste_into_focused_app(window: Arc<dyn LauncherWindow>) {
         if !wait_until_hidden(window.as_ref()) {
             return;
         }
-        let shift = wait_for_target().is_some_and(|app| is_terminal(&app));
+        wait_for_focus_to_leave();
         std::thread::sleep(SETTLE);
-        if !send_paste(shift) {
+        if !crate::platform::windows::keysynth::send_paste() {
             eprintln!("[paste] the chord reached nothing; the items are still on the clipboard");
         }
     });
-}
-
-fn send_paste(shift: bool) -> bool {
-    crate::platform::windows::keysynth::send_paste(shift)
 }
 
 fn wait_until_hidden(window: &dyn LauncherWindow) -> bool {
@@ -52,51 +48,11 @@ fn wait_until_hidden(window: &dyn LauncherWindow) -> bool {
     false
 }
 
-/// Nothing to name: every Windows app takes plain Ctrl+V, terminals included.
-fn wait_for_target() -> Option<String> {
+/// Every Windows app takes plain Ctrl+V, terminals included, so there is no
+/// target to name: only wait for the keyboard to leave the launcher.
+fn wait_for_focus_to_leave() {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     while Instant::now() < deadline && crate::platform::windows::keysynth::self_is_foreground() {
         std::thread::sleep(FOCUS_POLL);
-    }
-    None
-}
-
-/// Ctrl+V in a terminal is the literal-next key; paste there is Ctrl+Shift+V.
-fn is_terminal(app_id: &str) -> bool {
-    let id = app_id.trim();
-    if id.is_empty() {
-        return false;
-    }
-    if look_tools::surface(id) == look_tools::Surface::Terminal {
-        return true;
-    }
-    // A reverse-DNS app id names the binary in its last segment.
-    id.rsplit('.')
-        .next()
-        .is_some_and(|stem| look_tools::surface(stem) == look_tools::Surface::Terminal)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_terminal;
-
-    #[test]
-    fn terminals_are_recognised_by_app_id() {
-        assert!(is_terminal("kitty"));
-        assert!(is_terminal("Alacritty"));
-        // Legacy names exercise the terminal catalog and reverse-DNS parser,
-        // not support for another platform’s clipboard.
-        assert!(is_terminal("foot"));
-        assert!(is_terminal("org.kde.konsole"));
-        assert!(is_terminal("org.gnome.Terminal"));
-        assert!(is_terminal("org.gnome.Console"));
-        assert!(is_terminal("com.mitchellh.ghostty"));
-    }
-
-    #[test]
-    fn ordinary_apps_are_not_terminals() {
-        assert!(!is_terminal("firefox"));
-        assert!(!is_terminal("org.gnome.Nautilus"));
-        assert!(!is_terminal(""));
     }
 }

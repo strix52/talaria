@@ -10,6 +10,10 @@ const PREFIX_FILES: &[u8] = b"f\"";
 const PREFIX_FOLDERS: &[u8] = b"d\"";
 const PREFIX_REGEX: &[u8] = b"r\"";
 const RECENT_PREFIX: &[u8] = b"rc\"";
+/// The deep file search: every indexed file, as `f"`, where plain search shows
+/// only a few from Desktop and Downloads. A `:` command, so it is typed the
+/// way the other commands are; the trailing space is its trigger.
+const FILES_COMMANDS: [&[u8]; 2] = [b":files ", b":file "];
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedQuery {
@@ -46,7 +50,10 @@ impl ParsedQuery {
             };
         }
 
-        if let Some(rest) = strip_query_prefix(trimmed, PREFIX_FILES) {
+        let files = FILES_COMMANDS
+            .iter()
+            .find_map(|command| strip_query_prefix(input.trim_start(), command));
+        if let Some(rest) = files.or_else(|| strip_query_prefix(trimmed, PREFIX_FILES)) {
             return Self {
                 normalized_query: normalize_for_search(rest),
                 raw_query: None,
@@ -102,6 +109,7 @@ fn strip_query_prefix<'a>(input: &'a str, prefix: &[u8]) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::ParsedQuery;
+    use look_indexing::CandidateKind;
 
     #[test]
     fn recent_prefix_sets_flag_and_filter() {
@@ -116,6 +124,17 @@ mod tests {
         let parsed = ParsedQuery::from_input("RC\"");
         assert!(parsed.is_recent);
         assert!(parsed.normalized_query.is_empty());
+    }
+
+    #[test]
+    fn the_files_command_searches_every_file() {
+        for input in [":files report", ":FILE report", "f\"report"] {
+            let parsed = ParsedQuery::from_input(input);
+            assert_eq!(parsed.kind_filter, Some(CandidateKind::File), "{input}");
+            assert_eq!(parsed.normalized_query, "report", "{input}");
+        }
+        // Without its space it is still being typed: a plain query.
+        assert_eq!(ParsedQuery::from_input(":files").kind_filter, None);
     }
 
     #[test]

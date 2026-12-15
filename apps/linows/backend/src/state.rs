@@ -1,12 +1,13 @@
 use look_engine::BootstrapScope;
 use look_engine::QueryEngine;
+use look_engine::QuickFiles;
 use look_engine::config::RuntimeConfig;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +21,8 @@ const WATCHER_REFRESH_COOLDOWN_MS: u64 = 10_000;
 
 /// Exact filenames that the watcher should ignore - OS metadata droppings
 /// that file managers create as a side effect of normal directory access.
-const NOISY_NAMES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini", ".directory"];
+/// `.DS_Store` stays: folders copied from a Mac carry one.
+const NOISY_NAMES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
 
 /// Filename prefixes that signal a transient atomic-save artifact: Office
 /// lockfile (`~$`), Emacs autosave (`.#`), and the vim `.~` family.
@@ -99,6 +101,9 @@ pub struct AppState {
     /// `0` means "no refresh has completed yet" - first run is always allowed.
     last_refresh_completed_unix_ms: AtomicU64,
     watcher_control: Mutex<Option<mpsc::Sender<()>>>,
+    /// Where plain search may show files from, built from the config on the
+    /// first search after a load and kept until the config is read again.
+    quick_files: RwLock<Option<Arc<QuickFiles>>>,
 }
 
 impl Default for AppState {
@@ -121,6 +126,7 @@ impl AppState {
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
             watcher_control: Mutex::new(None),
+            quick_files: RwLock::new(None),
         };
 
         state.start_index_watchers();
@@ -130,6 +136,28 @@ impl AppState {
     /// Call after `host::install`, so the finished bootstrap can tell the UI.
     pub fn start_bootstrap(&self) {
         self.start_background_bootstrap();
+    }
+
+    /// The folders plain search may show files from, read from the config
+    /// once and kept until [`forget_quick_files`](Self::forget_quick_files).
+    pub fn quick_files(&self) -> Arc<QuickFiles> {
+        if let Some(files) = self
+            .quick_files
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            return Arc::clone(files);
+        }
+        let mut guard = self.quick_files.write().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(guard.get_or_insert_with(|| {
+            Arc::new(QuickFiles::from_config(&RuntimeConfig::load_cached()))
+        }))
+    }
+
+    /// The config changed: the next search reads the folders again.
+    pub fn forget_quick_files(&self) {
+        *self.quick_files.write().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     pub fn with_engine<T>(&self, f: impl FnOnce(&QueryEngine) -> T) -> T {
@@ -226,7 +254,7 @@ impl AppState {
             return;
         }
 
-        // Apps roots: small directories holding .desktop / .app entries. Safe to
+        // Apps roots: small directories holding Start menu shortcuts. Safe to
         // watch recursively - inode budget is tiny.
         let mut apps_roots: Vec<String> = config.app_scan_roots.clone();
         apps_roots.extend(extra_apps_roots());
@@ -651,7 +679,7 @@ mod tests {
         )));
         assert!(should_mark_dirty(&ev(
             EventKind::Modify(ModifyKind::Name(RenameMode::To)),
-            &["/usr/share/applications/firefox.desktop"],
+            &["C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Firefox.lnk"],
         )));
     }
 
@@ -721,7 +749,6 @@ mod tests {
             ".DS_Store",
             "Thumbs.db",
             "desktop.ini",
-            ".directory",
         ] {
             let p = PathBuf::from(format!("/home/u/Documents/{name}"));
             assert!(is_noisy_path(&p), "expected noisy: {name}");
@@ -753,14 +780,14 @@ mod tests {
     fn path_under_any_matches_root_and_descendants() {
         let roots = vec![
             PathBuf::from("/home/u/Documents"),
-            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("C:/ProgramData/Microsoft/Windows/Start Menu/Programs"),
         ];
         assert!(path_under_any(
             Path::new("/home/u/Documents/report.pdf"),
             &roots
         ));
         assert!(path_under_any(
-            Path::new("/usr/share/applications/firefox.desktop"),
+            Path::new("C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Firefox.lnk"),
             &roots
         ));
         // The root itself counts as "under" (e.g. an event on the watched dir).
@@ -795,6 +822,7 @@ mod tests {
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
             watcher_control: Mutex::new(None),
+            quick_files: RwLock::new(None),
         };
         assert!(!state.request_index_refresh());
         assert!(state.full_refresh_pending.load(Ordering::Acquire));

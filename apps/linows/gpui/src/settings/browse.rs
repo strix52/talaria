@@ -9,8 +9,8 @@ use std::collections::HashSet;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, ElementId, FontWeight, HighlightStyle, SharedString, StyledText,
-    UnderlineStyle, div, px,
+    AnyElement, Context, Div, ElementId, HighlightStyle, SharedString, StyledText, UnderlineStyle,
+    div, px,
 };
 use linows_backend::look_engine::lookbook::{
     Field as Setup, InstallRequest, PresentRequest, Preview,
@@ -501,7 +501,6 @@ impl Settings {
             .child(
                 div()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(th.text)
                     .child(TITLE),
             )
@@ -753,7 +752,6 @@ impl Settings {
             .child(
                 div()
                     .text_size(px(th.font_size + 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(th.text)
                     .child(SharedString::from(sheet.entry.name.clone())),
             )
@@ -918,7 +916,6 @@ impl Settings {
             .child(
                 div()
                     .text_size(px(th.font_size - 2.0))
-                    .font_weight(FontWeight::MEDIUM)
                     .text_color(th.text)
                     .child(SharedString::from(setup.label.clone())),
             )
@@ -1008,7 +1005,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             description: description.into(),
-            platforms: vec!["linux".into()],
+            platforms: vec!["windows".into()],
             requires: Vec::new(),
             files: vec![format!("{id}.toml")],
             bin: Vec::new(),

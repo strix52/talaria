@@ -13,7 +13,7 @@ use crate::theme::Theme;
 
 pub const ID: &str = "calc";
 const PLACEHOLDER: &str = "Type math expression";
-const SELECTED: &str = "Selected /calc";
+const SELECTED: &str = "Selected :calc";
 const INVALID: &str = "Invalid expression";
 const COPIED: &str = "Result copied";
 

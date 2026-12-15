@@ -99,7 +99,7 @@ fn walk_files(
             // walkdir's `file_type` doesn't follow Windows reparse points, so
             // gating on `is_dir()` here lets `Documents\My Music` (a junction
             // to `~\Music`) leak through and become a duplicate folder result.
-            if name.ends_with(".app") || should_skip_dir(name, &skip_dir_names) {
+            if should_skip_dir(name, &skip_dir_names) {
                 return false;
             }
 

@@ -25,6 +25,104 @@ const SCORE_ALIAS_SUBTITLE_MATCH: i64 = 1_260;
 /// extra pass over an already-bounded heap.
 const SHADOW_OVERFETCH: usize = 2;
 
+/// How many files plain search shows at most, all of them below every other
+/// row.
+pub const QUICK_FILE_LIMIT: usize = 3;
+/// The folders plain search takes its few files from.
+const QUICK_FILE_FOLDERS: [&str; 2] = ["Desktop", "Downloads"];
+
+/// What plain search may show of the file walker's rows. Apps, shortcuts,
+/// settings and a block's own rows rank as they always did; a file or folder
+/// the walker found shows only from these folders, at most
+/// [`QUICK_FILE_LIMIT`] of them, and never above another row. `:files`, `f"`
+/// and `d"` are where every indexed file is searched.
+#[derive(Clone, Debug, Default)]
+pub struct QuickFiles {
+    /// Lowercase, `/`-separated, each ending in `/`. Empty: no files.
+    roots: Vec<String>,
+}
+
+impl QuickFiles {
+    /// Files from inside these folders, and their subfolders.
+    pub fn from_roots<S: AsRef<str>>(roots: &[S]) -> Self {
+        let mut roots: Vec<String> = roots
+            .iter()
+            .map(|root| {
+                let mut root = comparable_path(root.as_ref());
+                if !root.ends_with('/') {
+                    root.push('/');
+                }
+                root
+            })
+            .collect();
+        roots.sort();
+        roots.dedup();
+        Self { roots }
+    }
+
+    /// Desktop and Downloads, wherever the config's scan roots put them (a
+    /// OneDrive-backed Desktop included), unless the config turned files off.
+    pub fn from_config(config: &RuntimeConfig) -> Self {
+        if !config.quick_search_files {
+            return Self::default();
+        }
+        let named = |root: &&String| {
+            let root = comparable_path(root);
+            let name = root.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            QUICK_FILE_FOLDERS
+                .iter()
+                .any(|folder| folder.eq_ignore_ascii_case(name))
+        };
+        let mut roots: Vec<String> = config
+            .file_scan_roots
+            .iter()
+            .filter(named)
+            .cloned()
+            .collect();
+        if let Some(home) = user_home_dir() {
+            roots.extend(QUICK_FILE_FOLDERS.iter().map(|folder| {
+                std::path::Path::new(&home)
+                    .join(folder)
+                    .to_string_lossy()
+                    .into_owned()
+            }));
+        }
+        Self::from_roots(&roots)
+    }
+
+    /// Whether plain search may score `candidate` at all.
+    fn admits(&self, candidate: &Candidate) -> bool {
+        if !is_walker_row(candidate) {
+            return true;
+        }
+        let path = comparable_path(&candidate.path);
+        self.roots
+            .iter()
+            .any(|root| path.starts_with(root.as_str()))
+    }
+}
+
+/// A file or folder the file walker found, as opposed to an app, a setting or
+/// a row a block declared.
+fn is_walker_row(candidate: &Candidate) -> bool {
+    matches!(candidate.kind, CandidateKind::File | CandidateKind::Folder)
+        && !QueryEngine::is_source_row(candidate)
+}
+
+fn comparable_path(path: &str) -> String {
+    path.replace('\\', "/").to_lowercase()
+}
+
+/// The walker rows quick search keeps before the shadow drop: the cap, with
+/// room for a file a source row stands in for.
+const QUICK_FILE_POOL: usize = QUICK_FILE_LIMIT * SHADOW_OVERFETCH;
+
+/// The ranked rows, then quick search's own pool of files.
+fn with_files(mut ranked: Vec<(u32, i64)>, files: Vec<(u32, i64)>) -> Vec<(u32, i64)> {
+    ranked.extend(files);
+    ranked
+}
+
 fn top_limit(mut ranked: Vec<(u32, i64)>, limit: usize) -> Vec<(u32, i64)> {
     ranked.truncate(limit);
     ranked
@@ -341,11 +439,15 @@ impl QueryEngine {
         normalized_query: &str,
         kind_filter: Option<&CandidateKind>,
         scope: Option<&str>,
+        quick: Option<&QuickFiles>,
         limit: usize,
     ) -> Vec<(u32, i64)> {
         // Stage 1: fast retrieval over all candidates into a bounded top-K pool.
         let prepared_query = prepare_query(normalized_query);
         let mut top = BinaryHeap::new();
+        // Quick search keeps the walker's rows in a pool of their own, so a
+        // folder of matching files cannot crowd every app out of `top`.
+        let mut files_top = BinaryHeap::new();
         let has_path_hint = normalized_query.contains('/');
         // Query-level flag reused across all candidates in this search pass.
         let settings_query = looks_like_settings_query(normalized_query);
@@ -362,7 +464,9 @@ impl QueryEngine {
         };
 
         for (idx, candidate) in self.candidates.iter().enumerate() {
-            if !Self::passes(candidate, kind_filter, scope) {
+            if !Self::passes(candidate, kind_filter, scope)
+                || quick.is_some_and(|quick| !quick.admits(&candidate.candidate))
+            {
                 continue;
             }
             // Use precomputed normalized strings from IndexedCandidate.
@@ -439,17 +543,19 @@ impl QueryEngine {
                 + path_depth_penalty(&candidate.candidate)
                 // Learned: picked before after typing this (or a related) query.
                 + pick_boosts.get(&(idx as u32)).copied().unwrap_or(0);
-            push_top_k(
-                &mut top,
-                ScoredMatch::new(idx as u32, final_score, &candidate.candidate.title),
-                pool_limit,
-            );
+            let scored = ScoredMatch::new(idx as u32, final_score, &candidate.candidate.title);
+            if quick.is_some() && is_walker_row(&candidate.candidate) {
+                push_top_k(&mut files_top, scored, QUICK_FILE_POOL);
+            } else {
+                push_top_k(&mut top, scored, pool_limit);
+            }
         }
 
         let mut ranked = finalize_top_k(top);
+        let files = finalize_top_k(files_top);
 
         if normalized_query.chars().count() < RERANK_MIN_QUERY_CHARS {
-            return top_limit(ranked, limit);
+            return with_files(top_limit(ranked, limit), files);
         }
 
         // Stage 2: quality rerank only the leading window to keep latency bounded.
@@ -471,10 +577,34 @@ impl QueryEngine {
                 title_a.cmp(title_b)
             })
         });
-        top_limit(ranked, limit)
+        with_files(top_limit(ranked, limit), files)
     }
 
+    /// Every match, ranked: what `f"`, `d"`, `r"` and the tests see.
     pub fn search_scored(&self, query: &str, limit: usize) -> Vec<(Candidate, i64)> {
+        self.search_ranked(query, limit, None)
+    }
+
+    /// What the launcher's plain search shows: [`search_scored`], with the
+    /// file walker's rows held to what `files` allows. A prefixed, scoped,
+    /// regex or empty query is not plain search and ranks as it always did.
+    ///
+    /// [`search_scored`]: Self::search_scored
+    pub fn search_quick(
+        &self,
+        query: &str,
+        limit: usize,
+        files: &QuickFiles,
+    ) -> Vec<(Candidate, i64)> {
+        self.search_ranked(query, limit, Some(files))
+    }
+
+    fn search_ranked(
+        &self,
+        query: &str,
+        limit: usize,
+        quick: Option<&QuickFiles>,
+    ) -> Vec<(Candidate, i64)> {
         if limit == 0 {
             return vec![];
         }
@@ -494,6 +624,15 @@ impl QueryEngine {
         // absorb the drops, filter, then truncate.
         let fetch = limit.saturating_mul(SHADOW_OVERFETCH).max(limit);
         let block = scoped.map(|(block, _)| block);
+        // Only a plain line is quick search. A scope names a block, whose
+        // own rows a cap on files would cut.
+        let quick = quick.filter(|_| {
+            kind_filter.is_none()
+                && block.is_none()
+                && !parsed_query.is_recent
+                && !parsed_query.is_regex
+                && !parsed_query.normalized_query.is_empty()
+        });
         let indices = if parsed_query.is_recent {
             self.search_recent_query(&parsed_query.normalized_query, block, fetch)
         } else if parsed_query.normalized_query.is_empty() && !parsed_query.is_regex {
@@ -501,7 +640,13 @@ impl QueryEngine {
         } else if parsed_query.is_regex {
             self.search_regex_query(parsed_query.raw_query.as_ref(), kind_filter, block, fetch)
         } else {
-            self.search_text_query(&parsed_query.normalized_query, kind_filter, block, fetch)
+            self.search_text_query(
+                &parsed_query.normalized_query,
+                kind_filter,
+                block,
+                quick,
+                fetch,
+            )
         };
 
         // A line opening with an argument-taking block's word names that row
@@ -519,9 +664,17 @@ impl QueryEngine {
             None => indices,
         };
 
+        // Shadowed rows go first, so a dropped file leaves its place to the
+        // next file; then the files go last, after any pinned row too.
+        let indices = self.drop_source_shadowed(indices);
+        let indices = match quick {
+            Some(_) => self.files_last(indices, limit),
+            None => indices,
+        };
+
         // Materialize Candidates only for the final top-K - the hot scoring loop
         // kept everything as (index, score) pairs to avoid per-push clones.
-        top_limit(self.drop_source_shadowed(indices), limit)
+        top_limit(indices, limit)
             .into_iter()
             .map(|(idx, score)| {
                 let mut candidate = self.candidates[idx as usize].candidate.clone();
@@ -563,7 +716,26 @@ impl QueryEngine {
             .collect()
     }
 
-    fn is_source_row(candidate: &Candidate) -> bool {
+    /// The file walker's rows after every other row, [`QUICK_FILE_LIMIT`] at
+    /// most and never more than half of `limit`, each scored below the row
+    /// above it so a later merge by score (the shell's URL and command rows)
+    /// cannot lift one back up.
+    fn files_last(&self, ranked: Vec<(u32, i64)>, limit: usize) -> Vec<(u32, i64)> {
+        let (files, mut rows): (Vec<_>, Vec<_>) = ranked
+            .into_iter()
+            .partition(|(idx, _)| is_walker_row(&self.candidates[*idx as usize].candidate));
+        // Half the list at most, so a short list still ends on a file.
+        let files = &files[..files.len().min(QUICK_FILE_LIMIT).min(limit / 2)];
+        rows.truncate(limit.saturating_sub(files.len()));
+        let mut floor = rows.last().map_or(i64::MAX, |(_, score)| *score);
+        for &(idx, score) in files {
+            floor = score.min(floor.saturating_sub(1));
+            rows.push((idx, floor));
+        }
+        rows
+    }
+
+    pub(crate) fn is_source_row(candidate: &Candidate) -> bool {
         candidate.id.starts_with(CandidateIdKind::PREFIX_SOURCE)
     }
 }
@@ -609,7 +781,8 @@ fn location_folder(loc: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::QueryEngine;
+    use super::{QUICK_FILE_LIMIT, QueryEngine, QuickFiles};
+    use crate::config::RuntimeConfig;
     use look_indexing::{Candidate, CandidateKind};
 
     #[test]
@@ -725,6 +898,166 @@ mod tests {
             ),
         ]);
         assert_eq!(engine.search_scored("look", 10).len(), 2);
+    }
+
+    fn quick_engine() -> QueryEngine {
+        let file = |name: &str, folder: &str| {
+            Candidate::new(
+                &format!("file:{folder}/{name}"),
+                CandidateKind::File,
+                name,
+                &format!("C:\\Users\\u\\{folder}\\{name}"),
+            )
+        };
+        let mut candidates = vec![
+            Candidate::new(
+                "app:report-builder",
+                CandidateKind::App,
+                "Report Builder",
+                "C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Report Builder.lnk",
+            ),
+            file("Report draft.docx", "Documents"),
+            file("report.pdf", "Documents"),
+        ];
+        for i in 0..5 {
+            candidates.push(file(&format!("report {i}.txt"), "Downloads"));
+        }
+        candidates.push(file("report.png", "Desktop"));
+        QueryEngine::new(candidates)
+    }
+
+    fn quick_files() -> QuickFiles {
+        QuickFiles::from_roots(&["C:\\Users\\u\\Desktop", "C:/Users/u/Downloads"])
+    }
+
+    #[test]
+    fn plain_search_ranks_every_app_above_every_file() {
+        let engine = quick_engine();
+        // Without the quick rules an exact file name outranks a prefix app match.
+        let everything = engine.search_scored("report.pdf", 20);
+        assert_eq!(everything[0].0.title.as_ref(), "report.pdf");
+
+        let quick = engine.search_quick("report", 20, &quick_files());
+        assert_eq!(quick[0].0.kind, CandidateKind::App);
+        let first_file = quick
+            .iter()
+            .position(|(c, _)| c.kind == CandidateKind::File)
+            .expect("a file");
+        assert!(
+            quick[first_file..]
+                .iter()
+                .all(|(c, _)| c.kind == CandidateKind::File)
+        );
+        assert!(quick.windows(2).all(|pair| pair[0].1 > pair[1].1));
+    }
+
+    #[test]
+    fn plain_search_shows_at_most_three_files_and_only_from_desktop_and_downloads() {
+        let quick = quick_engine().search_quick("report", 20, &quick_files());
+        let files: Vec<&str> = quick
+            .iter()
+            .filter(|(c, _)| c.kind == CandidateKind::File)
+            .map(|(c, _)| c.path.as_ref())
+            .collect();
+        assert_eq!(files.len(), QUICK_FILE_LIMIT);
+        assert!(
+            files
+                .iter()
+                .all(|path| path.contains("\\Desktop\\") || path.contains("\\Downloads\\")),
+            "{files:?}"
+        );
+    }
+
+    #[test]
+    fn with_files_off_plain_search_shows_none() {
+        let quick = quick_engine().search_quick("report", 20, &QuickFiles::default());
+        assert_eq!(quick.len(), 1);
+        assert_eq!(quick[0].0.kind, CandidateKind::App);
+    }
+
+    #[test]
+    fn the_files_command_still_searches_every_file() {
+        let engine = quick_engine();
+        for query in [":files report", "f\"report"] {
+            let deep = engine.search_quick(query, 20, &QuickFiles::default());
+            assert_eq!(deep.len(), 8, "{query}");
+            assert!(deep.iter().all(|(c, _)| c.kind == CandidateKind::File));
+        }
+    }
+
+    #[test]
+    fn a_folder_full_of_matching_files_cannot_push_out_a_weaker_app() {
+        let mut candidates = vec![Candidate::new(
+            "app:quarterly",
+            CandidateKind::App,
+            "Quarterly Report Viewer",
+            "C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Quarterly Report Viewer.lnk",
+        )];
+        for i in 0..200 {
+            let name = format!("report {i}.txt");
+            candidates.push(Candidate::new(
+                &format!("file:{name}"),
+                CandidateKind::File,
+                &name,
+                &format!("C:\\Users\\u\\Downloads\\{name}"),
+            ));
+        }
+        let engine = QueryEngine::new(candidates);
+        // Ranked as one pool, the files fill every place and the app is lost.
+        let everything = engine.search_scored("report", 20);
+        assert!(
+            everything
+                .iter()
+                .all(|(c, _)| c.kind == CandidateKind::File)
+        );
+
+        let quick = engine.search_quick("report", 20, &quick_files());
+        assert_eq!(quick.len(), 1 + QUICK_FILE_LIMIT);
+        assert_eq!(quick[0].0.title.as_ref(), "Quarterly Report Viewer");
+        assert!(
+            quick[1..]
+                .iter()
+                .all(|(c, _)| c.kind == CandidateKind::File)
+        );
+    }
+
+    #[test]
+    fn the_cap_keeps_room_for_the_files_at_a_small_limit() {
+        let quick = quick_engine().search_quick("report", 2, &quick_files());
+        assert_eq!(quick.len(), 2);
+        assert_eq!(quick[0].0.kind, CandidateKind::App);
+        assert_eq!(quick[1].0.kind, CandidateKind::File);
+    }
+
+    #[test]
+    fn quick_files_come_from_the_desktop_and_downloads_scan_roots() {
+        let config = RuntimeConfig {
+            file_scan_roots: vec![
+                "C:\\Users\\u\\OneDrive\\Desktop".to_string(),
+                "C:\\Users\\u\\Documents".to_string(),
+            ],
+            ..RuntimeConfig::default()
+        };
+        let quick = QuickFiles::from_config(&config);
+        let file = |path: &str| Candidate::new("file:x", CandidateKind::File, "x", path);
+        assert!(quick.admits(&file("C:\\Users\\u\\OneDrive\\Desktop\\x.txt")));
+        assert!(!quick.admits(&file("C:\\Users\\u\\Documents\\x.txt")));
+        // A row that is no file is never held back.
+        let app = Candidate::new(
+            "app:x",
+            CandidateKind::App,
+            "x",
+            "C:\\Users\\u\\Documents\\x.lnk",
+        );
+        assert!(quick.admits(&app));
+
+        let off = RuntimeConfig {
+            quick_search_files: false,
+            ..config
+        };
+        assert!(
+            !QuickFiles::from_config(&off).admits(&file("C:\\Users\\u\\OneDrive\\Desktop\\x.txt"))
+        );
     }
 
     fn recent_engine() -> QueryEngine {

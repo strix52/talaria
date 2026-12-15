@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Deferred, Div,
-    Entity, FontWeight, KeyDownEvent, ModifiersChangedEvent, PaintQuad, Pixels, Render,
-    ScrollStrategy, SharedString, Task, Transition, TransitionState, UniformListScrollHandle,
-    Window, canvas, deferred, div, point, prelude::*, px, size, svg, uniform_list,
+    Entity, KeyDownEvent, ModifiersChangedEvent, PaintQuad, Pixels, Render, ScrollStrategy,
+    SharedString, Task, Transition, TransitionState, UniformListScrollHandle, Window, canvas,
+    deferred, div, point, prelude::*, px, size, svg, uniform_list,
 };
 use linows_backend::health::HealthIssue;
 use linows_backend::host::LauncherWindow;
@@ -80,7 +80,10 @@ enum Performed {
     Failed(String),
     Done,
 }
-const DEBOUNCE: Duration = Duration::from_millis(70);
+/// A search takes a few ms, runs one at a time, and one that is stale by its
+/// turn never starts (see `query::run_newest`), so a longer wait only shows
+/// up as typing lag. Two keys that land together still share one search.
+const DEBOUNCE: Duration = Duration::from_millis(10);
 /// A row's picture, or the glyph that stands in for it.
 const EMPTY_STATE_H: f32 = 200.0;
 const EMPTY_STATE_ICON: f32 = 36.0;
@@ -181,6 +184,10 @@ pub struct Launcher {
     version: u64,
     /// A search for the current text is out; "No results" waits for it.
     searching: bool,
+    /// The last search came back empty and "No results" is on screen. While
+    /// the next one is out the panel and its hint stay, rather than blanking
+    /// and coming back on every key typed into a query that matches nothing.
+    no_results_shown: bool,
     /// The background picture being decoded, so a frame does not ask twice.
     backdrop_loading: Option<bgimage::Key>,
     /// A picture that would not decode is not tried again every frame.
@@ -313,6 +320,7 @@ impl Launcher {
             pressed: None,
             version: 0,
             searching: false,
+            no_results_shown: false,
             _search: None,
         };
         // Issues reported before this window existed.
@@ -370,8 +378,6 @@ impl Launcher {
                 input.set_text(&retained.query, cx);
                 input.select_all(cx);
             });
-        } else if home_lists() {
-            self.search(cx);
         }
     }
 
@@ -417,6 +423,7 @@ impl Launcher {
         // the index, so typing filters them rather than searching.
         if self.levels.is_active() {
             self.mode = Mode::Search;
+            self.no_results_shown = false;
             self.close_menu();
             self.set_rows(self.levels.rows(&query));
             self.selected = 0;
@@ -431,9 +438,12 @@ impl Launcher {
         }
         let home = query.trim().is_empty();
         let (mode, _) = Mode::of(&query);
+        if home || mode != self.mode {
+            self.no_results_shown = false;
+        }
         self.mode = mode;
         self.close_menu();
-        if home && !home_lists() {
+        if home {
             self.set_rows(Vec::new());
             self.selected = 0;
             cx.notify();
@@ -447,6 +457,8 @@ impl Launcher {
         // From an empty list there is nothing to spare by waiting.
         let debounce = !self.rows.is_empty();
         self.searching = true;
+        // Taken now, so a key typed during the debounce already makes it stale.
+        let ticket = query::ticket();
         self._search = Some(cx.spawn(async move |this, cx| {
             if debounce {
                 cx.background_executor().timer(DEBOUNCE).await;
@@ -455,7 +467,7 @@ impl Launcher {
             let rows = bg::blocking(move || {
                 let query = typed;
                 let started = std::time::Instant::now();
-                let rows = query::run(&query);
+                let rows = query::run_newest(ticket, &query)?;
                 if crate::probe_wanted() {
                     eprintln!(
                         "search {:.1} ms rows={} query={query:?}",
@@ -463,10 +475,14 @@ impl Launcher {
                         rows.len()
                     );
                 }
-                rows
+                Some(rows)
             })
             .get()
             .await;
+            // Stale before its turn: the newer search fills the list.
+            let Some(rows) = rows else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 if this.version != version {
                     return;
@@ -478,6 +494,11 @@ impl Launcher {
 
     fn finish_search(&mut self, rows: Vec<Row>, query: &str, cx: &mut Context<Self>) {
         self.searching = false;
+        // Empty again: nothing on screen changes, so nothing is redrawn.
+        if rows.is_empty() && self.rows.is_empty() && self.no_results_shown {
+            return;
+        }
+        self.no_results_shown = rows.is_empty();
         self.publish(rows, query);
         if let Some((for_query, id)) = self.pending_restore.take()
             && for_query == query
@@ -2037,7 +2058,6 @@ impl Launcher {
             .font_family(th.font_family.clone())
             .text_size(px(th.font_size))
             .text_color(th.text)
-            .when(classic(), |root| root.bg(th.backdrop()))
             .track_focus(&focus_handle)
             .capture_key_down(cx.listener(Self::drop_stale_repeat))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2050,18 +2070,11 @@ impl Launcher {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .when(!classic(), |el| el.m(px(theme::CONTENT_PADDING)))
+                    .m(px(theme::CONTENT_PADDING))
                     .flex()
                     .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
                     .child(
-                        div()
-                            .map(|el| {
-                                if classic() {
-                                    panel(el, th, 0.0)
-                                } else {
-                                    card(el, th, radius)
-                                }
-                            })
+                        card(div(), th, radius)
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
@@ -2129,7 +2142,15 @@ impl Launcher {
                         .text_size(px(th.font_size)),
                 )
             })
-            .child(search_field(self.input.clone(), placeholder))
+            .child(
+                // What they type reads in the mono face, like the rest of
+                // Talaria's text that is typed or copied.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(th.mono_family.clone())
+                    .child(search_field(self.input.clone(), placeholder)),
+            )
             .children(strip);
 
         // The bar rises in place, so its slot is fixed and the body below
@@ -2171,12 +2192,9 @@ impl Launcher {
             .flex()
             .flex_col()
             .min_w_0()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .child(row.title.clone()),
-            )
+            // Regular, as all of Talaria's text: the brighter colour sets the
+            // title apart from its muted context line.
+            .child(div().truncate().child(row.title.clone()))
             .when(!context.is_empty(), |col| {
                 col.child(muted_text(context, th).truncate())
             });
@@ -2306,7 +2324,6 @@ impl Launcher {
                 .child(
                     div()
                         .text_size(px(th.font_size + 1.0))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .child(SharedString::from(title.to_string())),
                 )
                 .child(
@@ -2368,7 +2385,10 @@ impl Launcher {
 
         let hint = if self.levels.is_active() {
             HINT_LEVEL.text()
-        } else if self.rows.is_empty() && !self.searching && self.mode == Mode::Search {
+        } else if self.rows.is_empty()
+            && (!self.searching || self.no_results_shown)
+            && self.mode == Mode::Search
+        {
             HINT_EMPTY.text()
         } else {
             self.mode.hint()
@@ -2394,7 +2414,7 @@ impl Launcher {
             .gap(px(theme::ROW_SPACING))
             .children(picks)
             .map(|card| {
-                if self.rows.is_empty() && self.searching {
+                if self.rows.is_empty() && self.searching && !self.no_results_shown {
                     card.child(div().flex_1())
                 } else if self.rows.is_empty() {
                     card.child(self.empty_state(th)).child(div().flex_1())
@@ -2442,7 +2462,6 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let th = theme::get();
         let frame = th.frame_size();
-        crate::host::fit(window, frame, cx);
         // Rasterize icons at the current window scale.
         let scale = window.scale_factor();
         self.icons.update(cx, |icons, _| icons.set_scale(scale));
@@ -2496,10 +2515,9 @@ impl Launcher {
             return self.command_screen(&th, cx).into_any_element();
         }
         // Gap 0 with a query: the classic framed panel. The resting home
-        // keeps the frosted bar in both modes. Without a compositor neither
-        // floats nor rests: always the panel.
-        let seated = classic() || (!th.floating() && !home);
-        let below = if home && !home_lists() {
+        // keeps the frosted bar in both modes.
+        let seated = !th.floating() && !home;
+        let below = if home {
             div().into_any_element()
         } else {
             self.results(seated, &th, cx).into_any_element()
@@ -2537,18 +2555,15 @@ impl Launcher {
         let radius = th.tile_radius();
         let body = div().size_full().flex().flex_col().map(|body| {
             if seated {
-                // Classic, the panel is the window: no inset, square corners
-                // (`--corner-radius: 0` until a compositor).
-                let edge = if classic() { 0.0 } else { radius };
                 body.child(
                     div()
                         .flex_1()
                         .min_h_0()
-                        .when(!classic(), |el| el.m(px(theme::CONTENT_PADDING)))
+                        .m(px(theme::CONTENT_PADDING))
                         .flex()
                         .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
                         .child(
-                            panel(div(), &th, edge)
+                            panel(div(), &th, radius)
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
@@ -2576,7 +2591,6 @@ impl Launcher {
             .font_family(th.font_family.clone())
             .text_size(px(th.font_size))
             .text_color(th.text)
-            .when(classic(), |root| root.bg(th.backdrop()))
             .track_focus(&focus_handle)
             .capture_key_down(cx.listener(Self::drop_stale_repeat))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2595,19 +2609,6 @@ impl Launcher {
             )
             .into_any_element()
     }
-}
-
-/// No compositor (bare X11): nothing blends a transparent pixel, so the
-/// classic framed panel is drawn, flush with the window, in every state.
-fn classic() -> bool {
-    crate::host::opaque()
-}
-
-/// Whether the empty query lists the index under the bar. The bar resting
-/// alone needs real transparency; without a compositor the framed panel stays
-/// and the empty query is searched.
-fn home_lists() -> bool {
-    classic()
 }
 
 /// Add `name` to `app_exclude_names` and reload. `Ok(false)` when it was
@@ -2721,6 +2722,7 @@ impl Launcher {
         }
         let follow = self.follow_pill.clone();
         let colour = theme::hsla_of(th.selection_fill);
+        let bar = theme::hsla_of(th.accent);
         let radius = th.control_radius();
         let shown = self.picked().is_some();
         canvas(
@@ -2760,6 +2762,16 @@ impl Launcher {
                 ))
                 .background(colour);
                 quad.corner_radii = gpui::Corners::all(px(radius));
+                window.paint_quad(quad);
+                // The accent bar at the leading edge, as Windows 11 marks a
+                // selected list item: the pill alone is a faint wash.
+                let bar_y = y + (theme::ROW_HEIGHT - theme::SELECTION_BAR_H) / 2.0;
+                let mut quad = PaintQuad::new(Bounds::new(
+                    point(bounds.origin.x, px(bar_y)),
+                    size(px(theme::SELECTION_BAR_W), px(theme::SELECTION_BAR_H)),
+                ))
+                .background(bar);
+                quad.corner_radii = gpui::Corners::all(px(theme::SELECTION_BAR_W / 2.0));
                 window.paint_quad(quad);
             },
         )

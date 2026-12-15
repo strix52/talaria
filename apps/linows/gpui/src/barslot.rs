@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use gpui::{
-    Animation, AnimationExt, Context, Div, FontWeight, SharedString, div, img, prelude::*, px, svg,
-};
+use gpui::{Animation, AnimationExt, Context, Div, SharedString, div, img, prelude::*, px, svg};
 use linows_backend::config::{self, ConfigUpdate};
 use linows_backend::look_engine::bar_slot::{self, BarSlot};
 use linows_backend::{launch, search};
@@ -332,9 +330,9 @@ const MAX_ITEMS: usize = 9;
 /// Easy-to-reach keys first; the picked set is then shown in ascending order.
 const EASINESS_ORDER: [u8; 9] = [1, 2, 3, 9, 8, 4, 7, 6, 5];
 const GAP: f32 = 8.0;
-const BADGE: f32 = 14.0;
-const BADGE_OFFSET: f32 = -4.0;
-const BADGE_FONT: f32 = 9.0;
+const BADGE: f32 = 16.0;
+const BADGE_OFFSET: f32 = -5.0;
+const BADGE_FONT: f32 = 11.0;
 const ICON_OPACITY: f32 = 0.82;
 const SCRIM_ALPHA: f32 = 0.72;
 
@@ -458,7 +456,6 @@ fn key_badge(key: u8, th: &Theme) -> Div {
         .border_color(theme::mix(th.text, th.border, 0.45))
         .font_family(th.mono_family.clone())
         .text_size(px(BADGE_FONT))
-        .font_weight(FontWeight::BOLD)
         .text_color(th.text)
         .child(SharedString::from(key.to_string()))
 }

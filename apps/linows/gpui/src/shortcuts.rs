@@ -5,7 +5,7 @@
 use std::sync::{LazyLock, Mutex};
 
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, SharedString, div, px};
+use gpui::{Div, SharedString, div, px};
 
 use crate::bindings;
 use crate::modes::{self, REGULAR_COMMANDS};
@@ -117,7 +117,7 @@ pub fn keys(id: &str) -> String {
 fn build() -> Vec<Group> {
     let command_names: Vec<String> = REGULAR_COMMANDS
         .iter()
-        .map(|e| format!("/{}", e.id))
+        .map(|e| crate::modes::command_label(e.id))
         .collect();
     vec![
         Group {
@@ -291,7 +291,7 @@ fn build() -> Vec<Group> {
                     "Enter",
                     "Open the speed test result in your browser",
                 ),
-                Entry::new(CALC_EVALUATE, "Enter", "Copy the result inside /calc"),
+                Entry::new(CALC_EVALUATE, "Enter", "Copy the result inside :calc"),
             ],
         },
     ]
@@ -377,9 +377,7 @@ pub fn filter_capsule(label: impl Into<SharedString>, on: bool, th: &Theme) -> D
             if on {
                 let mut wash = th.accent;
                 wash.alpha = FILTER_SELECTED_ALPHA;
-                el.bg(wash)
-                    .text_color(th.text)
-                    .font_weight(FontWeight::SEMIBOLD)
+                el.bg(wash).text_color(th.text)
             } else {
                 el.bg(th.control_fill)
                     .text_color(th.text_muted)
@@ -407,7 +405,6 @@ pub fn section_row(th: &Theme) -> Div {
 pub fn section_label(title: impl Into<SharedString>, th: &Theme) -> Div {
     div()
         .text_size(px(th.font_size + 1.0))
-        .font_weight(FontWeight::BOLD)
         .text_color(th.text)
         .child(title.into())
 }
@@ -417,9 +414,9 @@ pub fn key_cap(keys: impl Into<SharedString>, th: &Theme) -> Div {
         .px(px(KEY_PADDING_X))
         .py(px(KEY_PADDING_Y))
         .rounded_full()
-        .bg(th.control_fill)
+        .bg(th.key_fill())
         .font_family(th.mono_family.clone())
-        .text_size(px(th.font_size - 2.0))
+        .text_size(px(th.font_size - 1.0))
         .text_color(th.text)
         .whitespace_nowrap()
         .flex_shrink_0()
