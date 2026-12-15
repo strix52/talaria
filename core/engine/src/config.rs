@@ -61,16 +61,12 @@ pub const QUERY_SETTINGS_HINTS: [&str; 7] = [
     "screensaver",
 ];
 
-pub const SKIP_DIR_NAMES: [&str; 18] = [
+pub const SKIP_DIR_NAMES: [&str; 14] = [
     "node_modules",
     "target",
     "build",
     "dist",
-    "library",
-    "applications",
     "old firefox data",
-    "deriveddata",
-    "pods",
     "vendor",
     "out",
     "coverage",
@@ -588,7 +584,7 @@ ignored_patterns_sample=\n\
 lazy_indexing_enabled=true\n\
 # Reserved for older configuration files. Windows names are indexed as provided.\n\
 localized_app_names=false\n\
-skip_dir_names=node_modules,target,build,dist,library,applications,old firefox data,deriveddata,pods,vendor,out,coverage,tmp,cache,venv\n\
+skip_dir_names=node_modules,target,build,dist,old firefox data,vendor,out,coverage,tmp,cache,venv\n\
 \n\
 # How long the main query survives while Look is hidden, in seconds. 0 clears\n\
 # it on every hide; a negative value keeps it indefinitely.\n\
