@@ -3,11 +3,13 @@ use crate::index::{FILE_CANDIDATE_ID_PREFIX, FOLDER_CANDIDATE_ID_PREFIX};
 use crate::platform::paths::{
     PathPolicy, candidate_id_path_component, compile_ignore_glob, path_is_same_or_child,
 };
+use crate::search::is_quick_root;
 use globset::{GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState};
 use look_indexing::{Candidate, CandidateKind};
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::UNIX_EPOCH;
 
 // One `GlobSet` per path policy: a candidate is normalized once per distinct
@@ -25,6 +27,9 @@ fn modified_unix_s(metadata: Option<&std::fs::Metadata>) -> Option<i64> {
 
 const FOLDER_BUDGET_FACTOR: usize = 4;
 const MAX_WALK_THREADS: usize = 4;
+/// How many entries one root's walk may look at, as a multiple of what it
+/// may keep, before it stops.
+const WALK_CEILING_FACTOR: usize = 10;
 
 /// Kind and mtime for one walked entry. On Windows the walker already holds
 /// these from the directory listing, so asking it costs no extra call per
@@ -44,59 +49,161 @@ pub fn discover_local_files_and_folders(config: &RuntimeConfig, tx: mpsc::SyncSe
     roots.extend(config.file_scan_extra_roots.iter().cloned());
     roots.sort();
     roots.dedup();
+    // Desktop and Downloads first: plain search shows files from them, so a
+    // big Documents must not use up the limit before they are walked.
+    roots.sort_by_key(|root| !is_quick_root(root));
 
     // Compile the ignore matchers once, not once per root.
     let ignored_file_matchers = build_ignored_matchers(&config.ignored_file_patterns);
 
-    let budget = WalkBudget::new(config);
+    let mut files_left = config.file_scan_limit;
+    // Folders don't count toward the file limit; they get their own.
+    let mut folders_left = config.file_scan_limit.saturating_mul(FOLDER_BUDGET_FACTOR);
     for root in &roots {
-        walk_files(root, config, &ignored_file_matchers, &tx, &budget);
-        if budget.files_spent() {
+        if files_left == 0 {
             break;
         }
+        let kept = walk_files(
+            root,
+            config,
+            &ignored_file_matchers,
+            files_left,
+            folders_left,
+        );
+        files_left -= kept.files.len();
+        folders_left -= kept.folders.len();
+        for candidate in kept.folders.into_iter().chain(kept.files) {
+            let _ = tx.send(candidate);
+        }
     }
 }
 
-/// The walk runs on several threads, so the file and folder limits are
-/// shared counters. A slot is taken before a candidate is sent, so neither
-/// limit is ever passed.
-struct WalkBudget {
-    files: AtomicUsize,
-    folders: AtomicUsize,
-    file_limit: usize,
-    folder_limit: usize,
+/// One walked file or folder, ordered shallowest first, then by path.
+struct Found {
+    depth: usize,
+    path: String,
+    candidate: Candidate,
 }
 
-impl WalkBudget {
-    fn new(config: &RuntimeConfig) -> Self {
+impl Found {
+    fn key(&self) -> (usize, &str) {
+        (self.depth, &self.path)
+    }
+}
+
+impl PartialEq for Found {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Found {}
+
+impl PartialOrd for Found {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Found {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+/// The `limit` shallowest entries seen so far, ties broken by path. The walk
+/// runs on several threads in no fixed order, but this set depends only on
+/// what is on disk, so the same folder always gives the same index.
+struct Shallowest {
+    heap: BinaryHeap<Found>,
+    limit: usize,
+}
+
+impl Shallowest {
+    fn new(limit: usize) -> Self {
         Self {
-            files: AtomicUsize::new(0),
-            folders: AtomicUsize::new(0),
-            file_limit: config.file_scan_limit,
-            // Folders don't count toward the file limit; they get their own.
-            folder_limit: config.file_scan_limit.saturating_mul(FOLDER_BUDGET_FACTOR),
+            heap: BinaryHeap::new(),
+            limit,
         }
     }
 
-    fn take(counter: &AtomicUsize, limit: usize) -> bool {
-        counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .is_ok()
+    /// Whether nothing at `depth` or deeper can get in any more.
+    fn closed_at(&self, depth: usize) -> bool {
+        self.heap.len() >= self.limit && self.heap.peek().is_none_or(|top| top.depth < depth)
     }
 
-    fn take_file(&self) -> bool {
-        Self::take(&self.files, self.file_limit)
+    fn offer(&mut self, found: Found) {
+        if self.heap.len() < self.limit {
+            self.heap.push(found);
+        } else if self.heap.peek().is_some_and(|top| found < *top) {
+            self.heap.pop();
+            self.heap.push(found);
+        }
     }
 
-    fn take_folder(&self) -> bool {
-        Self::take(&self.folders, self.folder_limit)
+    fn into_sorted(self) -> Vec<Candidate> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|found| found.candidate)
+            .collect()
+    }
+}
+
+struct Kept {
+    files: Vec<Candidate>,
+    folders: Vec<Candidate>,
+}
+
+/// A [`Shallowest`] the walker threads share. `closed_from` mirrors
+/// `closed_at` without the lock, so most entries never take it.
+struct Shared {
+    set: Mutex<Shallowest>,
+    closed_from: AtomicUsize,
+}
+
+impl Shared {
+    fn new(limit: usize) -> Self {
+        let set = Shallowest::new(limit);
+        let closed_from = if set.closed_at(0) { 0 } else { usize::MAX };
+        Self {
+            set: Mutex::new(set),
+            closed_from: AtomicUsize::new(closed_from),
+        }
     }
 
-    fn files_spent(&self) -> bool {
-        self.files.load(Ordering::Relaxed) >= self.file_limit
+    fn closed_at(&self, depth: usize) -> bool {
+        depth >= self.closed_from.load(Ordering::Relaxed)
     }
+
+    fn offer(&self, found: Found) {
+        let mut set = self
+            .set
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if set.closed_at(found.depth) {
+            return;
+        }
+        set.offer(found);
+        if let Some(top) = set.heap.peek().filter(|_| set.heap.len() >= set.limit) {
+            self.closed_from.store(top.depth + 1, Ordering::Relaxed);
+        }
+    }
+
+    fn into_sorted(self) -> Vec<Candidate> {
+        self.set
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .into_sorted()
+    }
+}
+
+/// One root's walk: what it keeps, and how far it has looked.
+struct RootWalk {
+    files: Shared,
+    folders: Shared,
+    visited: AtomicUsize,
+    ceiling: usize,
 }
 
 /// Up to four walker threads: most of the walk is waiting on the disk, and
@@ -111,11 +218,14 @@ fn walk_files(
     path: &str,
     config: &RuntimeConfig,
     ignored_file_matchers: &IgnoredFileMatchers,
-    tx: &mpsc::SyncSender<Candidate>,
-    budget: &WalkBudget,
-) {
+    files_left: usize,
+    folders_left: usize,
+) -> Kept {
     if should_exclude_path(path, &config.file_exclude_paths) {
-        return;
+        return Kept {
+            files: Vec::new(),
+            folders: Vec::new(),
+        };
     }
 
     let mut walker = WalkBuilder::new(path);
@@ -163,25 +273,38 @@ fn walk_files(
             true
         });
 
+    let walk = RootWalk {
+        files: Shared::new(files_left),
+        folders: Shared::new(folders_left),
+        visited: AtomicUsize::new(0),
+        ceiling: files_left
+            .saturating_add(folders_left)
+            .saturating_mul(WALK_CEILING_FACTOR),
+    };
     walker.build_parallel().run(|| {
-        let tx = tx.clone();
-        Box::new(move |entry| {
+        Box::new(|entry| {
             let Ok(entry) = entry else {
                 return WalkState::Continue;
             };
-            visit_entry(&entry, path, ignored_file_matchers, &tx, budget)
+            visit_entry(&entry, path, ignored_file_matchers, &walk)
         })
     });
+
+    Kept {
+        files: walk.files.into_sorted(),
+        folders: walk.folders.into_sorted(),
+    }
 }
 
 fn visit_entry(
     entry: &ignore::DirEntry,
     root: &str,
     ignored_file_matchers: &IgnoredFileMatchers,
-    tx: &mpsc::SyncSender<Candidate>,
-    budget: &WalkBudget,
+    walk: &RootWalk,
 ) -> WalkState {
-    if budget.files_spent() {
+    // A hard stop for a root far bigger than the limits, so one huge folder
+    // can't hold up indexing. Only past it does thread timing pick the set.
+    if walk.visited.fetch_add(1, Ordering::Relaxed) >= walk.ceiling {
         return WalkState::Quit;
     }
 
@@ -191,6 +314,15 @@ fn visit_entry(
     };
     if path_str == root {
         return WalkState::Continue;
+    }
+    let depth = entry.depth();
+
+    // Once everything kept is shallower than `depth`, nothing at that depth
+    // or below can get in: such an entry is skipped, and a folder isn't
+    // listed.
+    let closed = |depth: usize| walk.files.closed_at(depth) && walk.folders.closed_at(depth);
+    if closed(depth) {
+        return WalkState::Skip;
     }
 
     let Some(name) = path_buf.file_name().and_then(|s| s.to_str()) else {
@@ -202,18 +334,26 @@ fn visit_entry(
     };
     let modified_at = modified_unix_s(Some(&metadata));
 
-    if metadata.is_dir() {
-        if !budget.take_folder() {
-            return WalkState::Continue;
-        }
-        let key = format!(
-            "{FOLDER_CANDIDATE_ID_PREFIX}{}",
-            candidate_id_path_component(path_str)
-        );
-        let mut candidate = Candidate::new(&key, CandidateKind::Folder, name, path_str);
-        candidate.subtitle = Some(CandidateKind::Folder.as_str().into());
+    let found = |kind: CandidateKind, prefix: &str| {
+        let key = format!("{prefix}{}", candidate_id_path_component(path_str));
+        let mut candidate = Candidate::new(&key, kind.clone(), name, path_str);
+        candidate.subtitle = Some(kind.as_str().into());
         candidate.fs_modified_at_unix_s = modified_at;
-        let _ = tx.send(candidate);
+        Found {
+            depth,
+            path: path_str.to_string(),
+            candidate,
+        }
+    };
+
+    if metadata.is_dir() {
+        if !walk.folders.closed_at(depth) {
+            walk.folders
+                .offer(found(CandidateKind::Folder, FOLDER_CANDIDATE_ID_PREFIX));
+        }
+        if closed(depth + 1) {
+            return WalkState::Skip;
+        }
         return WalkState::Continue;
     }
 
@@ -229,17 +369,10 @@ fn visit_entry(
             return WalkState::Continue;
         }
 
-        if !budget.take_file() {
-            return WalkState::Quit;
+        if !walk.files.closed_at(depth) {
+            walk.files
+                .offer(found(CandidateKind::File, FILE_CANDIDATE_ID_PREFIX));
         }
-        let key = format!(
-            "{FILE_CANDIDATE_ID_PREFIX}{}",
-            candidate_id_path_component(path_str)
-        );
-        let mut candidate = Candidate::new(&key, CandidateKind::File, name, path_str);
-        candidate.subtitle = Some(CandidateKind::File.as_str().into());
-        candidate.fs_modified_at_unix_s = modified_at;
-        let _ = tx.send(candidate);
     }
     WalkState::Continue
 }
@@ -472,6 +605,83 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_over_limit_folder_gives_the_same_shallowest_files_every_time() {
+        let root = temp_path("same-set");
+        std::fs::create_dir_all(&root).expect("should create the root");
+        for file in 0..6 {
+            std::fs::write(root.join(format!("top{file}.txt")), "x").expect("should write file");
+        }
+        for folder in 0..6 {
+            let dir = root.join(format!("f{folder}")).join("deeper");
+            std::fs::create_dir_all(&dir).expect("should create test directories");
+            for file in 0..20 {
+                std::fs::write(dir.join(format!("n{file}.txt")), "x").expect("should write file");
+                std::fs::write(dir.parent().unwrap().join(format!("m{file}.txt")), "x")
+                    .expect("should write file");
+            }
+        }
+
+        let files = |candidates: Vec<Candidate>| {
+            candidates
+                .into_iter()
+                .filter(|candidate| candidate.kind == CandidateKind::File)
+                .map(|candidate| candidate.path.to_string())
+                .collect::<Vec<_>>()
+        };
+        let first = files(discover_in(&root, 10));
+        for _ in 0..5 {
+            assert_eq!(files(discover_in(&root, 10)), first);
+        }
+        assert_eq!(first.len(), 10);
+        // The six at the top, then the first four one level down by path.
+        let top = first.iter().filter(|path| path.contains("top")).count();
+        assert_eq!(top, 6, "{first:?}");
+        assert!(
+            first.iter().all(|path| !path.contains("deeper")),
+            "{first:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_and_downloads_are_walked_before_documents() {
+        let home = temp_path("quick-first");
+        let documents = home.join("Documents");
+        let downloads = home.join("Downloads");
+        std::fs::create_dir_all(&documents).expect("should create Documents");
+        std::fs::create_dir_all(&downloads).expect("should create Downloads");
+        for file in 0..20 {
+            std::fs::write(documents.join(format!("doc{file}.txt")), "x").expect("should write");
+        }
+        std::fs::write(downloads.join("setup.exe"), "x").expect("should write");
+
+        let config = RuntimeConfig {
+            file_scan_roots: vec![
+                documents.to_string_lossy().into_owned(),
+                downloads.to_string_lossy().into_owned(),
+            ],
+            file_scan_depth: 4,
+            file_scan_limit: 5,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::sync_channel(1024);
+        discover_local_files_and_folders(&config, tx);
+        let titles = rx
+            .try_iter()
+            .filter(|candidate| candidate.kind == CandidateKind::File)
+            .map(|candidate| candidate.title.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(titles.len(), 5);
+        assert!(
+            titles.iter().any(|title| title == "setup.exe"),
+            "{titles:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     // A junction reports itself, not its target, in the directory listing; it

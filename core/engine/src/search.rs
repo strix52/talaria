@@ -66,17 +66,10 @@ impl QuickFiles {
         if !config.quick_search_files {
             return Self::default();
         }
-        let named = |root: &&String| {
-            let root = comparable_path(root);
-            let name = root.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-            QUICK_FILE_FOLDERS
-                .iter()
-                .any(|folder| folder.eq_ignore_ascii_case(name))
-        };
         let mut roots: Vec<String> = config
             .file_scan_roots
             .iter()
-            .filter(named)
+            .filter(|root| is_quick_root(root))
             .cloned()
             .collect();
         if let Some(home) = user_home_dir() {
@@ -100,6 +93,15 @@ impl QuickFiles {
             .iter()
             .any(|root| path.starts_with(root.as_str()))
     }
+}
+
+/// Whether a scan root is a Desktop or Downloads folder, wherever it is.
+pub(crate) fn is_quick_root(root: &str) -> bool {
+    let root = comparable_path(root);
+    let name = root.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    QUICK_FILE_FOLDERS
+        .iter()
+        .any(|folder| folder.eq_ignore_ascii_case(name))
 }
 
 /// A file or folder the file walker found, as opposed to an app, a setting or
