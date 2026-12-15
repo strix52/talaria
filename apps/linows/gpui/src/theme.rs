@@ -564,7 +564,8 @@ fn system_preset(look: Option<SystemLook>) -> Preset {
             tint: [0.96, 0.96, 0.97],
             font: [0.0, 0.0, 0.0],
             border: [0.0, 0.0, 0.0],
-            opacities: None,
+            // A light rim: the dark hairline at the default 14% read heavy.
+            opacities: Some([DEFAULT_TINT_OPACITY, DEFAULT_FONT_OPACITY, 0.09]),
             secondary: c(60, 60, 60, 1.0),
             muted: c(100, 100, 100, 1.0),
             panel: c(255, 255, 255, 0.5),
@@ -599,17 +600,29 @@ fn system_preset(look: Option<SystemLook>) -> Preset {
             preset.selection,
             accent,
             accent,
+            false,
         )
     };
-    // min_by keeps the first of equals, so the shade nearest the accent wins
-    // a tie.
-    if let Some(accent) = look
+    // What the glass needs with no accent cost at all: the text colour as
+    // the accent. The first Windows shade that needs no more wins; a dark
+    // accent (navy, dark red) on dark glass gets none, so its palest shade is
+    // lightened toward the text until it reads at that face, rather than the
+    // glass thickening to 0.80 for it.
+    let free = floor(opaque(text));
+    let costs_nothing =
+        |accent: Rgba| floor(accent).is_some_and(|need| free.is_none_or(|free| need <= free));
+    let shades: Vec<Rgba> = look
         .accents
         .iter()
         .map(|&[r, g, b]| c(r, g, b, 1.0))
-        .filter_map(|accent| floor(accent).map(|floor| (accent, floor)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(accent, _)| accent)
+        .collect();
+    let palest = *shades.last().expect("four shades");
+    let lightened = (1..=10).map(|step| mix(opaque(text), palest, step as f32 / 10.0));
+    if let Some(accent) = shades
+        .iter()
+        .copied()
+        .chain(lightened)
+        .find(|&accent| costs_nothing(accent))
     {
         preset.accent = accent;
         preset.on_accent = on_fill(accent);
@@ -821,6 +834,13 @@ impl Theme {
         // need a thicker face to read on the selected row than the text
         // colour does (Rosé Pine, Dracula, Kanagawa): then the bar takes the
         // text colour and the glass stays thinner.
+        // The Acrylic recipe is on the compositor's frost only; a background
+        // picture is drawn by Talaria with no luminosity layer.
+        let acrylic = frost
+            && get(BG_IMAGE_KEY).is_none()
+            && compositor_blur
+            && crate::blur::can_frost()
+            && crate::blur::acrylic();
         let floor_with = |mark| {
             glass_floor(
                 tint_rgb,
@@ -829,6 +849,7 @@ impl Theme {
                 preset.selection,
                 preset.accent,
                 mark,
+                acrylic,
             )
         };
         let (selection_mark, floor) = match (floor_with(preset.accent), floor_with(text)) {
@@ -1140,9 +1161,8 @@ fn contrast(a: Rgba, b: Rgba) -> f32 {
 /// selected row's title counts as text, its context line (drawn in the
 /// secondary tone there) as faint text, and the accent and the selection
 /// bar's `mark` as graphics. None when even a solid card falls short; the
-/// colours are then the user's. The Acrylic recipe only pulls the desktop's
-/// lightness toward the tint before the face goes on, so the bare desktop
-/// stays the worst case and the floor holds with or without it.
+/// colours are then the user's. With `acrylic` the desktop is the one the
+/// Acrylic recipe hands the face: see [`worst_desktop`].
 fn glass_floor(
     tint: Rgba,
     control: Rgba,
@@ -1150,12 +1170,9 @@ fn glass_floor(
     selection: Rgba,
     accent: Rgba,
     mark: Rgba,
+    acrylic: bool,
 ) -> Option<f32> {
-    let desktop = if luminance(tint) > 0.5 {
-        Rgba::new(0.0, 0.0, 0.0, 1.0)
-    } else {
-        Rgba::new(1.0, 1.0, 1.0, 1.0)
-    };
+    let desktop = worst_desktop(tint, acrylic);
     (0..=100).map(|i| i as f32 / 100.0).find(|&face| {
         let card = over(control, veil(tint, face_share(face, control.alpha)));
         let seen = over(card, desktop);
@@ -1170,6 +1187,50 @@ fn glass_floor(
             && reads_selected(secondary, GLASS_FAINT_CONTRAST)
             && reads_selected(mark, GLASS_ACCENT_CONTRAST)
     })
+}
+
+/// The desktop that leaves the least contrast behind a card of this tint:
+/// white behind a dark tint, black behind a light one. Under the Acrylic
+/// recipe the luminosity layer has already given it
+/// [`crate::blur::ACRYLIC_LUMINOSITY`] of the tint's brightness, so white
+/// behind dark glass reaches the face as a grey and the face can be thinner.
+/// The mix is taken in gamma and in linear light, whichever leaves less
+/// contrast, with the grain at its brightest (or darkest) on top.
+fn worst_desktop(tint: Rgba, acrylic: bool) -> Rgba {
+    let light_tint = luminance(tint) > 0.5;
+    let pole = if light_tint { 0.0 } else { 1.0 };
+    let level = if acrylic {
+        let share = crate::blur::ACRYLIC_LUMINOSITY;
+        let grain = crate::blur::ACRYLIC_NOISE;
+        let y = luminance(tint);
+        let gamma = pole + (y - pole) * share;
+        let linear = to_srgb(to_linear(pole) + (to_linear(y) - to_linear(pole)) * share);
+        if light_tint {
+            gamma.min(linear) * (1.0 - grain)
+        } else {
+            let v = gamma.max(linear);
+            v + (1.0 - v) * grain
+        }
+    } else {
+        pole
+    };
+    Rgba::new(level, level, level, 1.0)
+}
+
+fn to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn to_srgb(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// Source-over, what the CSS gradient stacks resolve to on a transparent
@@ -1393,6 +1454,7 @@ mod tests {
                     preset.selection,
                     preset.accent,
                     mark,
+                    false,
                 )
             };
             assert!(
@@ -1423,14 +1485,77 @@ mod tests {
         accents: [[255, 255, 0]; 4],
     };
 
+    /// Navy on dark glass: every Windows shade of it would thicken the face,
+    /// so the palest is lightened until it costs nothing.
+    #[test]
+    fn a_dark_windows_accent_is_lightened_not_paid_for_in_face() {
+        let navy = SystemLook {
+            light: false,
+            accents: [[0, 0, 128], [16, 16, 140], [28, 28, 160], [40, 40, 180]],
+        };
+        let preset = system_preset(Some(navy));
+        let shades: Vec<Rgba> = navy
+            .accents
+            .iter()
+            .map(|&[r, g, b]| c(r, g, b, 1.0))
+            .collect();
+        assert!(!shades.contains(&preset.accent), "{:?}", preset.accent);
+        let text = Rgba::new(1.0, 1.0, 1.0, 1.0);
+        let floor = |accent| {
+            glass_floor(
+                Rgba::new(preset.tint[0], preset.tint[1], preset.tint[2], 1.0),
+                preset.control,
+                [text, opaque(preset.secondary), opaque(preset.muted)],
+                preset.selection,
+                accent,
+                accent,
+                false,
+            )
+        };
+        assert_eq!(floor(preset.accent), floor(text));
+        *SYSTEM_LOOK.write().unwrap() = Some(navy);
+        assert!(glass(&[("ui_theme", SYSTEM_THEME)]).card_face().alpha <= 0.7);
+    }
+
+    /// The Acrylic layer turns white behind dark glass into a grey, so Glass
+    /// can thin out to the clamp; black behind light glass lifts the same way.
+    #[test]
+    fn under_acrylic_the_glass_is_sized_for_the_toned_desktop() {
+        let dark = worst_desktop(Rgba::new(0.06, 0.06, 0.07, 1.0), true);
+        assert!((0.5..0.8).contains(&dark.color.red), "{:?}", dark);
+        let light = worst_desktop(Rgba::new(0.96, 0.96, 0.97, 1.0), true);
+        assert!((0.3..0.6).contains(&light.color.red), "{:?}", light);
+        let glass = preset(DEFAULT_THEME);
+        let text = Rgba::new(1.0, 1.0, 1.0, 1.0);
+        let floor = |acrylic| {
+            glass_floor(
+                Rgba::new(glass.tint[0], glass.tint[1], glass.tint[2], 1.0),
+                glass.control,
+                [text, opaque(glass.secondary), opaque(glass.muted)],
+                glass.selection,
+                glass.accent,
+                glass.accent,
+                acrylic,
+            )
+            .expect("Glass has a floor")
+        };
+        assert!(floor(true) < floor(false));
+        assert!(
+            floor(true) <= DEFAULT_TINT_OPACITY * DEFAULT_BLUR_OPACITY,
+            "{}",
+            floor(true)
+        );
+    }
+
     #[test]
     fn the_system_theme_takes_the_windows_shade_that_reads_soonest() {
         let dark = system_preset(Some(BLUE_DARK));
         assert_eq!(dark.accent, c(166, 216, 255, 1.0));
         assert_eq!(dark.tint, preset(DEFAULT_THEME).tint);
         let light = system_preset(Some(BLUE_LIGHT));
-        // Dark2 reads at the same face as Dark1; the first of equals wins.
-        assert_eq!(light.accent, c(0, 90, 158, 1.0));
+        // Dark1 still costs a hundredth of face; Dark2 is the first that
+        // costs nothing.
+        assert_eq!(light.accent, c(0, 66, 117, 1.0));
         assert!(luminance(Rgba::new(light.tint[0], light.tint[1], light.tint[2], 1.0)) > 0.5);
         assert_eq!(light.border, [0.0; 3]);
         let yellow = system_preset(Some(YELLOW_LIGHT));

@@ -268,17 +268,18 @@ impl Launcher {
             })
             .detach();
         }
-        // The compositor answers whether it frosts only once a window is
-        // attached, and the tint depends on it: resolve again, from the
-        // config already loaded, when the answer moved. The Acrylic brush is
-        // toned to the tint the theme has now and follows it on later frames.
-        let could_frost = blur::can_frost();
+        // The compositor answers whether it frosts, and whether the Acrylic
+        // recipe built, only once a window is attached, and the face depends
+        // on both: resolve again, from the config already loaded, when an
+        // answer moved. The recipe is toned to the tint the theme has now and
+        // follows it on later frames.
+        let glass_before = (blur::can_frost(), blur::acrylic());
         blur::attach_window(window, theme::get().tint_rgb());
         // The System theme follows a light/dark or accent change made while
         // Talaria was hidden.
         let system_moved = theme::system_look_moved()
             && theme::entries().get("ui_theme").map(String::as_str) == Some(theme::SYSTEM_THEME);
-        if blur::can_frost() != could_frost || system_moved {
+        if (blur::can_frost(), blur::acrylic()) != glass_before || system_moved {
             theme::install(Theme::from_config());
         }
 

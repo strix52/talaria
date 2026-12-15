@@ -53,6 +53,7 @@ pub fn mark(frame: &mut Vec<Patch>, card: &Bounds<Pixels>, radius: f32) {
 }
 
 static SUPPORTED: AtomicBool = AtomicBool::new(false);
+static ACRYLIC: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// A compositor needs a dispatcher queue on its thread and gpui makes
@@ -276,7 +277,17 @@ pub fn attach_window(window: &Window, tint: [f32; 3]) {
             });
         }
         SUPPORTED.store(layer.is_some(), Ordering::Relaxed);
+        ACRYLIC.store(
+            layer.as_ref().is_some_and(|layer| layer.acrylic),
+            Ordering::Relaxed,
+        );
     });
+}
+
+/// Whether the cards show the Acrylic recipe, not the plain blur: the theme
+/// sizes the glass for the desktop the recipe hands it.
+pub fn acrylic() -> bool {
+    ACRYLIC.load(Ordering::Relaxed)
 }
 
 /// Follows the theme's tint, from the frame that commits the cards.
