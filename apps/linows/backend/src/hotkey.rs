@@ -1,0 +1,67 @@
+//! Launcher hotkey configuration for Windows.
+
+use crate::health;
+use look_engine::config::RuntimeConfig;
+use look_engine::hotkey::{HotkeyCheck, LauncherHotkey};
+use serde::Serialize;
+
+/// Windows can choose a different launcher hotkey or leave it unbound.
+pub const CONFIGURABLE: bool = true;
+pub const CONFLICT_REMEDY: &str = if CONFIGURABLE {
+    "free it or set another launcher_hotkey, then reload the config"
+} else {
+    "free it and restart Talaria"
+};
+
+pub fn configured() -> LauncherHotkey {
+    RuntimeConfig::load_cached().launcher_hotkey
+}
+
+#[derive(Serialize)]
+pub struct LauncherHotkeyState {
+    pub display: String,
+    pub default_spec: String,
+    pub default_display: Option<String>,
+    pub configurable: bool,
+}
+
+pub fn launcher_hotkey_state() -> LauncherHotkeyState {
+    let launcher = configured();
+    LauncherHotkeyState {
+        display: launcher.display,
+        default_display: HotkeyCheck::new(&launcher.default_spec).display,
+        default_spec: launcher.default_spec,
+        configurable: CONFIGURABLE,
+    }
+}
+
+pub fn hotkey_check(spec: &str) -> HotkeyCheck {
+    HotkeyCheck::new(spec)
+}
+
+/// A shell's bind attempt, surfaced as a health issue: a launcher with a dead
+/// hotkey is still reachable by relaunching it.
+pub fn report_bind(launcher: &LauncherHotkey, result: Result<(), String>) {
+    match result {
+        Ok(()) => {
+            if let Some(warning) = &launcher.warning {
+                health::report(health::ISSUE_HOTKEY, warning.clone());
+            }
+        }
+        // Carries the config warning too: only the first report per id is kept.
+        Err(e) => health::report(
+            health::ISSUE_HOTKEY,
+            format!(
+                "{}{} could not be registered ({e}). Another app may hold the key - \
+                 {CONFLICT_REMEDY}. Until then, open Talaria again from the app menu \
+                 to show this window.",
+                launcher
+                    .warning
+                    .as_ref()
+                    .map(|warning| format!("{warning}. "))
+                    .unwrap_or_default(),
+                launcher.display
+            ),
+        ),
+    }
+}

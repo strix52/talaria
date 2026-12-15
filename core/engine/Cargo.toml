@@ -1,0 +1,35 @@
+[package]
+name = "look-engine"
+edition = "2024"
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+version = "0.1.0"
+
+# Declared rather than left in `src/bin/`, which `.gitignore` drops.
+[[bin]]
+name = "refcon"
+path = "src/refcon.rs"
+
+[dependencies]
+look-indexing = { path = "../indexing" }
+look-matching = { path = "../matching" }
+look-ranking = { path = "../ranking" }
+look-sources = { path = "../sources" }
+look-storage = { path = "../storage" }
+look-tools = { path = "../tools" }
+ignore = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+unicode-normalization = "0.1"
+globset = "0.4.18"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
