@@ -114,13 +114,11 @@ pub fn record_usage_for_query(
     });
 
     if found {
-        let db_path = crate::state::default_db_path();
-        if let Ok(store) = look_storage::SqliteStore::open(&db_path) {
-            let _ = store.record_usage_event(candidate_id, action);
-            if let Some(key) = pick_key {
-                let _ = store.record_query_pick(&key, candidate_id);
-            }
-        }
+        let _ = crate::kept_store::with_store(|store| {
+            let usage = store.record_usage_event(candidate_id, action);
+            let pick = pick_key.map_or(Ok(()), |key| store.record_query_pick(&key, candidate_id));
+            usage.and(pick)
+        });
     }
 
     UsageResult {

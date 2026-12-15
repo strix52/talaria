@@ -20,6 +20,7 @@ pub mod highlight;
 pub mod host;
 pub mod hotkey;
 mod http;
+mod kept_store;
 pub mod launch;
 pub mod launch_query;
 pub mod lookbook;
