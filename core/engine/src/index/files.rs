@@ -24,6 +24,19 @@ fn modified_unix_s(metadata: Option<&std::fs::Metadata>) -> Option<i64> {
 
 const FOLDER_BUDGET_FACTOR: usize = 4;
 
+/// Kind and mtime for one walked entry. On Windows the walker already holds
+/// these from the directory listing, so asking it costs no extra call per
+/// entry. A link describes itself there and not what it points to, so a
+/// symlink or a junction (`Documents\My Music` points at `~\Music`) is
+/// followed with `fs::metadata`, as every entry was before.
+fn entry_metadata(entry: &ignore::DirEntry) -> Option<std::fs::Metadata> {
+    if entry.path_is_symlink() {
+        std::fs::metadata(entry.path()).ok()
+    } else {
+        entry.metadata().ok()
+    }
+}
+
 pub fn discover_local_files_and_folders(config: &RuntimeConfig, tx: mpsc::SyncSender<Candidate>) {
     let mut roots = config.file_scan_roots.clone();
     roots.extend(config.file_scan_extra_roots.iter().cloned());
@@ -111,7 +124,7 @@ fn walk_files(
             break;
         }
 
-        let path_buf = entry.into_path();
+        let path_buf = entry.path();
         let Some(path_str) = path_buf.to_str() else {
             continue;
         };
@@ -123,10 +136,7 @@ fn walk_files(
             continue;
         };
 
-        // One stat per entry, reused for both kind and mtime. `fs::metadata`
-        // follows symlinks, matching the old `Path::is_dir`/`is_file` calls,
-        // which each did their own separate stat on top of the mtime read.
-        let Ok(metadata) = std::fs::metadata(&path_buf) else {
+        let Some(metadata) = entry_metadata(&entry) else {
             continue;
         };
         let modified_at = modified_unix_s(Some(&metadata));
@@ -215,7 +225,7 @@ mod tests {
     use super::{discover_local_files_and_folders, should_exclude_path};
     use crate::config::RuntimeConfig;
     use crate::platform::paths::compile_ignore_matcher;
-    use look_indexing::CandidateKind;
+    use look_indexing::{Candidate, CandidateKind};
     use std::sync::mpsc;
 
     fn temp_path(prefix: &str) -> std::path::PathBuf {
@@ -330,6 +340,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn discover_in(root: &std::path::Path, file_scan_limit: usize) -> Vec<Candidate> {
+        let config = RuntimeConfig {
+            file_scan_roots: vec![root.to_string_lossy().into_owned()],
+            file_scan_depth: 4,
+            file_scan_limit,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::sync_channel(1024);
+        discover_local_files_and_folders(&config, tx);
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn walked_entries_carry_their_kind_and_modified_time() {
+        let root = temp_path("kinds");
+        std::fs::create_dir_all(root.join("Projects")).expect("should create test directories");
+        std::fs::write(root.join("Projects").join("plan.txt"), "plan").expect("should write file");
+
+        let candidates = discover_in(&root, 100);
+        let kind_of = |title: &str| {
+            let found = candidates
+                .iter()
+                .find(|candidate| candidate.title.as_ref() == title)
+                .unwrap_or_else(|| panic!("{title} was not listed: {candidates:?}"));
+            assert!(
+                found.fs_modified_at_unix_s.is_some(),
+                "{title} has no mtime"
+            );
+            found.kind.clone()
+        };
+        assert_eq!(kind_of("Projects"), CandidateKind::Folder);
+        assert_eq!(kind_of("plan.txt"), CandidateKind::File);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A junction reports itself, not its target, in the directory listing; it
+    // must still be listed as the folder it points to.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_to_a_folder_is_listed_as_a_folder() {
+        let root = temp_path("junction");
+        let target = temp_path("junction-target");
+        std::fs::create_dir_all(&root).expect("should create the root");
+        std::fs::create_dir_all(&target).expect("should create the target");
+        let link = root.join("Linked");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .expect("should run mklink");
+        assert!(made.status.success(), "mklink /J failed: {made:?}");
+
+        let candidates = discover_in(&root, 100);
+        assert!(
+            candidates.iter().any(|candidate| {
+                candidate.kind == CandidateKind::Folder && candidate.title.as_ref() == "Linked"
+            }),
+            "{candidates:?}"
+        );
+
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&target);
     }
 
     #[test]
