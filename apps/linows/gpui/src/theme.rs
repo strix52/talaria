@@ -85,11 +85,16 @@ const SHADOW_ALPHA: f32 = 0.25;
 /// The glass edge, inside the border: a thin light rim all round, a brighter
 /// line along the top and a soft glow under it, as light catches a pane.
 const RIM_WIDTH: f32 = 1.0;
+/// White on a dark face. A light face takes a dark rim instead, or the
+/// white one would vanish into it.
 const RIM_ALPHA: f32 = 0.08;
+const RIM_ALPHA_ON_LIGHT: f32 = 0.14;
 const TOP_LINE_ALPHA: f32 = 0.16;
+const TOP_LINE_ALPHA_ON_LIGHT: f32 = 0.7;
 const TOP_GLOW_OFFSET_Y: f32 = 10.0;
 const TOP_GLOW_BLUR: f32 = 22.0;
 const TOP_GLOW_ALPHA: f32 = 0.05;
+const TOP_GLOW_ALPHA_ON_LIGHT: f32 = 0.25;
 const DIVIDER_ALPHA: f32 = 0.32;
 
 pub const DEFAULT_THEME: &str = "kanagawa";
@@ -109,10 +114,20 @@ const HINTS_KEY: &str = "hints_enabled";
 /// `search_placeholder=` or no line at all shows none.
 const PLACEHOLDER_KEY: &str = "search_placeholder";
 const BLUR_OPACITY_KEY: &str = "ui_blur_opacity";
-/// Mica's, the default blur style. Tint Opacity is multiplied by it only
-/// where frost shows through, so a frosted card's tint lands near 62% and
-/// the glass reads, while a card with nothing behind it stays at 96%.
-pub const DEFAULT_BLUR_OPACITY: f32 = 0.65;
+/// The Blur Opacity the Mica style wrote before the glass pass. It meant
+/// "the default", so a saved 0.95 reads as unset and gets today's default.
+const OLD_DEFAULT_BLUR_OPACITY: f32 = 0.95;
+/// Where frost shows through, a card's whole face (tint and control fill
+/// together) is Tint Opacity times Blur Opacity. The default aims the face
+/// at about 69%, then rises per theme until the text reads; see
+/// [`glass_floor`]. A card with nothing behind it keeps Tint Opacity alone.
+pub const DEFAULT_BLUR_OPACITY: f32 = 0.72;
+/// The contrast the default glass keeps against the worst desktop behind it:
+/// white under a dark theme, black under a light one. Body and secondary
+/// text need 4.5:1, the faint hint text 3:1 (WCAG AA). The Acrylic layer
+/// planned next should let the face thin out again.
+const GLASS_TEXT_CONTRAST: f32 = 4.5;
+const GLASS_FAINT_CONTRAST: f32 = 3.0;
 pub const DEFAULT_TINT_OPACITY: f32 = 0.96;
 pub const DEFAULT_FONT_OPACITY: f32 = 0.96;
 pub const DEFAULT_BORDER_OPACITY: f32 = 0.5;
@@ -125,7 +140,7 @@ pub const PLATFORM_FONT: &str = "Segoe UI";
 /// Kindle reads as paper, so it asks for a serif.
 const KINDLE_FONT: &str = "Noto Serif";
 /// Bundled in the exe (see `fonts.rs`), so it never falls back on Windows.
-const PLATFORM_MONO: &str = "OpenMono Kinky";
+pub(crate) const PLATFORM_MONO: &str = "OpenMono Kinky";
 
 /// One preset's palette, plus the triplets the config is seeded with.
 #[derive(Clone)]
@@ -469,6 +484,12 @@ pub struct Theme {
     pub bg_blur: f32,
     /// `ui_compositor_blur`: whether the frost behind the window is wanted.
     pub compositor_blur: bool,
+    /// Frost behind the cards, the compositor's or the background picture's.
+    /// The tint's alpha is then the whole face's, control fill included.
+    pub glass: bool,
+    /// Blur Opacity in effect: the config's, else this theme's
+    /// [`DEFAULT_BLUR_OPACITY`] raised until its text reads.
+    pub blur_opacity: f32,
     /// `animations_enabled`: off collapses every motion to its last frame.
     pub animations: bool,
     /// `hints_enabled`: the hint lines and the author link.
@@ -584,23 +605,38 @@ impl Theme {
         } else {
             preset.clone()
         };
+        // On glass the faint tones are drawn at full strength: whatever
+        // shows through the card already takes contrast from them.
+        let (secondary, muted) = if frost {
+            (opaque(preset.secondary), opaque(preset.muted))
+        } else {
+            (preset.secondary, preset.muted)
+        };
+        let tint_rgb = rgba(triplet("ui_tint", tint_fallback), 1.0);
+        let tint_opacity = num("ui_tint_opacity", tint_op);
+        let default_blur_opacity = glass_floor(tint_rgb, preset.control, [text, secondary, muted])
+            .map_or(1.0, |floor| {
+                if tint_opacity <= 0.0 {
+                    return DEFAULT_BLUR_OPACITY;
+                }
+                (floor / tint_opacity).clamp(DEFAULT_BLUR_OPACITY, 1.0)
+            });
+        let blur_opacity = get(BLUR_OPACITY_KEY)
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| (v - OLD_DEFAULT_BLUR_OPACITY).abs() > 0.001)
+            .unwrap_or(default_blur_opacity);
 
         Self {
             // Blur Opacity thins the tint only where there is frost to show
             // through it, the compositor's or the background picture's;
             // otherwise Tint Opacity alone decides, as the webview settled.
-            tint: rgba(
-                triplet("ui_tint", tint_fallback),
-                num("ui_tint_opacity", tint_op)
-                    * if frost {
-                        num(BLUR_OPACITY_KEY, DEFAULT_BLUR_OPACITY)
-                    } else {
-                        1.0
-                    },
+            tint: veil(
+                tint_rgb,
+                tint_opacity * if frost { blur_opacity } else { 1.0 },
             ),
             text,
-            text_secondary: preset.secondary,
-            text_muted: preset.muted,
+            text_secondary: secondary,
+            text_muted: muted,
             panel_fill: preset.panel,
             control_fill: preset.control,
             selection_fill: preset.selection,
@@ -626,6 +662,8 @@ impl Theme {
             bg_opacity: num(BG_OPACITY_KEY, DEFAULT_BG_OPACITY),
             bg_blur: num(BG_BLUR_KEY, DEFAULT_BG_BLUR),
             compositor_blur,
+            glass: frost,
+            blur_opacity,
             animations: get(ANIMATIONS_KEY) != Some("false"),
             hints: get(HINTS_KEY) != Some("false"),
             placeholder: get(PLACEHOLDER_KEY).unwrap_or_default().to_string().into(),
@@ -694,8 +732,23 @@ impl Theme {
     }
 
     /// The top bar and results card: control fill over the tint (`.pane-tile`).
+    /// On glass the tint's alpha is the whole face's, so the tint under the
+    /// control fill thins until the two add up to it, and a card shows as
+    /// much of the frost as the framed panel does.
     pub fn card_face(&self) -> Rgba {
-        over(self.control_fill, self.tint)
+        if !self.glass {
+            return over(self.control_fill, self.tint);
+        }
+        let under = veil(
+            self.tint,
+            face_share(self.tint.alpha, self.control_fill.alpha),
+        );
+        over(self.control_fill, under)
+    }
+
+    /// The face's colour is light, so the edge takes dark ink.
+    fn light_face(&self) -> bool {
+        luminance(self.tint) > 0.5
     }
 
     /// A card's shadows: the glass edge inside it, and a drop shadow under
@@ -717,15 +770,30 @@ impl Theme {
 
     /// The rim and the top highlight, as inset shadows. Each reaches past the
     /// border by its own width, since the border is painted over them.
+    /// On a light face the rim is dark and the highlight stronger, since a
+    /// faint white line disappears into a pale card.
     pub fn glass_edge(&self) -> Vec<BoxShadow> {
-        let light = |alpha: f32| hsla(0.0, 0.0, 1.0, alpha);
+        let white = |alpha: f32| hsla(0.0, 0.0, 1.0, alpha);
+        let (rim, top_line, top_glow) = if self.light_face() {
+            (
+                hsla(0.0, 0.0, 0.0, RIM_ALPHA_ON_LIGHT),
+                white(TOP_LINE_ALPHA_ON_LIGHT),
+                white(TOP_GLOW_ALPHA_ON_LIGHT),
+            )
+        } else {
+            (
+                white(RIM_ALPHA),
+                white(TOP_LINE_ALPHA),
+                white(TOP_GLOW_ALPHA),
+            )
+        };
         let under_border = self.border_thickness + RIM_WIDTH;
         vec![
-            BoxShadow::new(px(0.0), px(0.0), light(RIM_ALPHA))
+            BoxShadow::new(px(0.0), px(0.0), rim)
                 .spread_radius(px(under_border))
                 .inset(),
-            BoxShadow::new(px(0.0), px(under_border), light(TOP_LINE_ALPHA)).inset(),
-            BoxShadow::new(px(0.0), px(TOP_GLOW_OFFSET_Y), light(TOP_GLOW_ALPHA))
+            BoxShadow::new(px(0.0), px(under_border), top_line).inset(),
+            BoxShadow::new(px(0.0), px(TOP_GLOW_OFFSET_Y), top_glow)
                 .blur_radius(px(TOP_GLOW_BLUR))
                 .inset(),
         ]
@@ -799,6 +867,54 @@ pub fn mix(a: Rgba, b: Rgba, share: f32) -> Rgba {
     )
 }
 
+/// The tint's alpha under a control fill of `control` so the two together
+/// cover `face`: 1 - (1 - face) / (1 - control), none if the fill alone
+/// already covers that much.
+fn face_share(face: f32, control: f32) -> f32 {
+    if control >= 1.0 {
+        return 0.0;
+    }
+    (1.0 - (1.0 - face) / (1.0 - control)).clamp(0.0, 1.0)
+}
+
+/// WCAG relative luminance of an opaque sRGB colour.
+fn relative_luminance(c: Rgba) -> f32 {
+    let lin = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.color.red) + 0.7152 * lin(c.color.green) + 0.0722 * lin(c.color.blue)
+}
+
+/// WCAG contrast ratio of two opaque colours, 1 to 21.
+fn contrast(a: Rgba, b: Rgba) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The least whole-face alpha, in hundredths, at which a card of this tint
+/// and control fill keeps `[text, secondary, faint]` readable over the
+/// worst desktop: white behind a dark tint, black behind a light one. None
+/// when even a solid card falls short; the colours are then the user's.
+fn glass_floor(tint: Rgba, control: Rgba, [text, secondary, faint]: [Rgba; 3]) -> Option<f32> {
+    let desktop = if luminance(tint) > 0.5 {
+        Rgba::new(0.0, 0.0, 0.0, 1.0)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 1.0)
+    };
+    (0..=100).map(|i| i as f32 / 100.0).find(|&face| {
+        let card = over(control, veil(tint, face_share(face, control.alpha)));
+        let seen = over(card, desktop);
+        let reads = |ink: Rgba, need: f32| contrast(over(ink, seen), seen) >= need;
+        reads(text, GLASS_TEXT_CONTRAST)
+            && reads(secondary, GLASS_TEXT_CONTRAST)
+            && reads(faint, GLASS_FAINT_CONTRAST)
+    })
+}
+
 /// Source-over, what the CSS gradient stacks resolve to on a transparent
 /// window. One flat colour per face keeps it a single quad.
 fn over(top: Rgba, bottom: Rgba) -> Rgba {
@@ -850,6 +966,120 @@ mod tests {
                 .as_ref(),
             "Type whatever you want"
         );
+    }
+
+    /// Frost from a background picture: the same glass as the compositor's,
+    /// and the one a test can turn on.
+    fn glass(pairs: &[(&str, &str)]) -> Theme {
+        let mut pairs = pairs.to_vec();
+        pairs.push((BG_IMAGE_KEY, "C:/pics/wall.png"));
+        theme(&pairs)
+    }
+
+    const PRESET_IDS: [&str; 8] = [
+        "catppuccin",
+        "tokyo-night",
+        "rose-pine",
+        "gruvbox",
+        "dracula",
+        "kanagawa",
+        "kindle",
+        "liquid",
+    ];
+
+    #[test]
+    fn every_preset_names_a_real_preset() {
+        let ids: Vec<&str> = PRESETS.iter().map(|p| p.id).collect();
+        assert_eq!(ids, PRESET_IDS);
+    }
+
+    #[test]
+    fn the_default_glass_keeps_every_preset_readable_on_any_desktop() {
+        for id in PRESET_IDS {
+            let th = glass(&[("ui_theme", id)]);
+            let face = th.card_face();
+            assert!(
+                (0.55..=0.9).contains(&face.alpha),
+                "{id}: the card face is {:.2}",
+                face.alpha
+            );
+            let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
+            let black = Rgba::new(0.0, 0.0, 0.0, 1.0);
+            for desktop in [white, black] {
+                let seen = over(face, desktop);
+                let ratio = |ink: Rgba| contrast(over(ink, seen), seen);
+                assert!(ratio(th.text) >= 4.49, "{id}: text {:.2}", ratio(th.text));
+                assert!(
+                    ratio(th.text_secondary) >= 4.49,
+                    "{id}: secondary {:.2}",
+                    ratio(th.text_secondary)
+                );
+                assert!(
+                    ratio(th.text_muted) >= 2.99,
+                    "{id}: faint {:.2}",
+                    ratio(th.text_muted)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn on_glass_the_card_and_the_panel_show_the_same_tint() {
+        for id in PRESET_IDS {
+            let th = glass(&[("ui_theme", id)]);
+            assert!(
+                (th.card_face().alpha - th.tint.alpha).abs() < 1e-4,
+                "{id}: card {:.3}, panel {:.3}",
+                th.card_face().alpha,
+                th.tint.alpha
+            );
+        }
+    }
+
+    #[test]
+    fn a_chosen_blur_opacity_sets_the_whole_face() {
+        let th = glass(&[("ui_theme", "kanagawa"), (BLUR_OPACITY_KEY, "0.7")]);
+        assert!((th.card_face().alpha - DEFAULT_TINT_OPACITY * 0.7).abs() < 1e-4);
+        assert!((0.55..=0.7).contains(&th.card_face().alpha));
+        let liquid = glass(&[("ui_theme", "liquid"), (BLUR_OPACITY_KEY, "0.8")]);
+        assert!((0.55..=0.7).contains(&liquid.card_face().alpha));
+    }
+
+    #[test]
+    fn a_saved_old_default_reads_as_unset() {
+        let saved = glass(&[(BLUR_OPACITY_KEY, "0.95")]);
+        let unset = glass(&[]);
+        assert_eq!(saved.blur_opacity, unset.blur_opacity);
+        assert_eq!(saved.tint.alpha, unset.tint.alpha);
+        assert!(unset.blur_opacity >= DEFAULT_BLUR_OPACITY);
+    }
+
+    #[test]
+    fn without_glass_the_tint_and_faint_text_keep_their_preset_alpha() {
+        let th = theme(&[("ui_theme", "kanagawa")]);
+        if th.glass {
+            return;
+        }
+        assert_eq!(th.tint.alpha, DEFAULT_TINT_OPACITY);
+        assert!(th.text_muted.alpha < 1.0);
+        assert_eq!(glass(&[("ui_theme", "kanagawa")]).text_muted.alpha, 1.0);
+    }
+
+    #[test]
+    fn a_card_draws_its_glass_edge_inside_and_its_shadow_outside() {
+        let th = theme(&[]);
+        let shadows = th.card_shadow();
+        assert!(shadows[..3].iter().all(|s| s.inset));
+        let drops: Vec<_> = shadows.iter().filter(|s| !s.inset).collect();
+        assert_eq!(drops.len(), if th.frosted() { 0 } else { 1 });
+        assert_eq!(th.glass_edge().len(), 3);
+    }
+
+    #[test]
+    fn the_rim_is_dark_on_a_light_face_and_light_on_a_dark_one() {
+        let rim = |id: &str| glass(&[("ui_theme", id)]).glass_edge()[0].color;
+        assert!(rim("kindle") == hsla(0.0, 0.0, 0.0, RIM_ALPHA_ON_LIGHT).into());
+        assert!(rim("kanagawa") == hsla(0.0, 0.0, 1.0, RIM_ALPHA).into());
     }
 
     #[test]

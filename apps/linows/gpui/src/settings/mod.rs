@@ -109,8 +109,9 @@ const BLUR_STYLE_HINTS: [&str; 3] = [
     "Translucent with blur",
     "Lightest acrylic",
 ];
-/// The blur opacity each style brings along, lightest last.
-const BLUR_STYLE_OPACITY: [f32; 3] = [theme::DEFAULT_BLUR_OPACITY, 0.5, 0.35];
+/// The blur opacity each style brings along, lightest last. Mica brings none:
+/// the theme's own default, which keeps its text readable.
+const BLUR_STYLE_OPACITY: [Option<f32>; 3] = [None, Some(0.5), Some(0.35)];
 const BLUR_STYLE_DEFAULT: usize = 0;
 
 /// A switch's config spelling.
@@ -143,6 +144,8 @@ pub(super) enum Slot {
     TintOpacity,
     FontOpacity,
     BorderOpacity,
+    /// The theme's Blur Opacity in effect, its own default when unset.
+    BlurOpacity,
 }
 
 impl Slot {
@@ -221,7 +224,7 @@ static BLUR_OPACITY: Slider = unit(
     BLUR_OPACITY_KEY,
     "Blur Opacity",
     theme::DEFAULT_BLUR_OPACITY,
-    Slot::Plain,
+    Slot::BlurOpacity,
 );
 static SETTINGS_BLUR: Slider = Slider {
     key: SETTINGS_BLUR_KEY,
@@ -734,6 +737,7 @@ impl Settings {
             Slot::TintOpacity => preset.opacities.map_or(spec.default, |o| o[0]),
             Slot::FontOpacity => preset.opacities.map_or(spec.default, |o| o[1]),
             Slot::BorderOpacity => preset.opacities.map_or(spec.default, |o| o[2]),
+            Slot::BlurOpacity => return Theme::from_entries(&self.entries).blur_opacity,
             Slot::Plain => spec.default,
         };
         self.number(spec.key, fallback)
@@ -839,7 +843,9 @@ impl Settings {
         self.set(BLUR_STYLE_KEY, style);
         self.set(
             BLUR_OPACITY_KEY,
-            format_value(BLUR_STYLE_OPACITY[at], BLUR_OPACITY.decimals),
+            BLUR_STYLE_OPACITY[at]
+                .map(|value| format_value(value, BLUR_OPACITY.decimals))
+                .unwrap_or_default(),
         );
         self.apply(cx);
     }
