@@ -102,12 +102,12 @@ const BAR_SCRIPT_SILENT: &str = "Printed nothing";
 const BAR_SCRIPT_COPIED: &str = "Script output copied";
 /// Every style keeps the text readable: none goes below the theme's own
 /// floor. "Acrylic" was a thinner tint, not Windows' Acrylic layer, and over
-/// a white desktop it dropped text to 3:1 and less; its saved spellings now
-/// read as Mica, raised to the floor (see `theme::RETIRED_BLUR_STYLES`).
+/// a white desktop it dropped text to 3:1 and less; its saved spellings are
+/// rewritten to Glass on load (see `retire_old_blur_style`).
 const BLUR_STYLES: &[Option_] = &[
-    ("high_contrast", "Mica"),
-    ("dense", "Mica (Denser)"),
-    ("solid", "Mica (Solid)"),
+    ("high_contrast", "Glass"),
+    ("dense", "Glass (Denser)"),
+    ("solid", "Solid"),
 ];
 const BLUR_STYLE_HINTS: [&str; 3] = [
     "The thinnest glass your theme's text reads on",
@@ -630,6 +630,7 @@ impl Settings {
 
     fn read_entries() -> HashMap<String, String> {
         let mut entries = (*theme::entries()).clone();
+        retire_old_blur_style(&mut entries);
         let flag = |on: bool| if on { "true" } else { "false" }.to_string();
         entries.insert(
             advanced::LAUNCH_AT_LOGIN.key.to_string(),
@@ -1453,9 +1454,49 @@ fn format_value(value: f32, decimals: usize) -> String {
     format!("{value:.decimals$}")
 }
 
+/// A retired "Acrylic" style reads as Glass, the first style, with the Blur
+/// Opacity it wrote cleared so the theme's floor applies. The theme already
+/// draws it that way; this makes the screen show it and Save Config keep it.
+fn retire_old_blur_style(entries: &mut HashMap<String, String>) {
+    if entries
+        .get(BLUR_STYLE_KEY)
+        .is_some_and(|style| theme::RETIRED_BLUR_STYLES.contains(&style.as_str()))
+    {
+        entries.insert(
+            BLUR_STYLE_KEY.to_string(),
+            BLUR_STYLES[BLUR_STYLE_DEFAULT].0.to_string(),
+        );
+        entries.remove(BLUR_OPACITY_KEY);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_acrylic_style_loads_as_glass_at_the_floor() {
+        for style in theme::RETIRED_BLUR_STYLES {
+            let mut entries = HashMap::from([
+                (BLUR_STYLE_KEY.to_string(), style.to_string()),
+                (BLUR_OPACITY_KEY.to_string(), "0.35".to_string()),
+            ]);
+            retire_old_blur_style(&mut entries);
+            assert_eq!(
+                entries.get(BLUR_STYLE_KEY).map(String::as_str),
+                Some("high_contrast")
+            );
+            assert!(!entries.contains_key(BLUR_OPACITY_KEY), "{style}");
+        }
+
+        let mut kept = HashMap::from([
+            (BLUR_STYLE_KEY.to_string(), "dense".to_string()),
+            (BLUR_OPACITY_KEY.to_string(), "0.9".to_string()),
+        ]);
+        let before = kept.clone();
+        retire_old_blur_style(&mut kept);
+        assert_eq!(kept, before);
+    }
 
     #[test]
     fn tabs_cycle_both_ways() {

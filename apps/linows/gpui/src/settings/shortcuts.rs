@@ -47,10 +47,7 @@ const MODIFIER_KEYS: [&str; 6] = [
     "control", "shift", "alt", "platform", "function", "capslock",
 ];
 
-static TIPS: Hint = Hint::new(&[
-    Piece::Key("Tips: t\"word", "web EN/VI/JA translation"),
-    Piece::Key(":kill", "force quit apps"),
-]);
+static TIPS: Hint = Hint::new(&[Piece::Key("Tips: t\"word", "web EN/VI/JA translation")]);
 
 #[derive(Clone, Default)]
 pub(super) struct View {
