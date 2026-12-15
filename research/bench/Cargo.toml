@@ -1,0 +1,19 @@
+[package]
+name = "talaria-research-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+unicode-normalization = "0.1"
+memchr = "2"
+nucleo-matcher = "0.3"
+walkdir = "2"
+ignore = "0.4"
+rayon = "1"
+look-storage = { path = "../../core/storage" }
+
+[profile.release]
+debug = false
