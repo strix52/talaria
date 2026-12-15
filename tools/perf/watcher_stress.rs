@@ -73,7 +73,7 @@ fn main() {
     let scenarios = vec![
         ("sync-client",           sync_client_scenario()),
         ("active-downloader",     active_downloader_scenario()),
-        ("apt-install-burst",     apt_install_burst_scenario()),
+        ("installer-burst",       installer_burst_scenario()),
         ("vim-edit-storm",        vim_edit_storm_scenario()),
         ("deep-tree-npm-install", deep_tree_scenario()),
     ];
@@ -290,16 +290,16 @@ fn active_downloader_scenario() -> Vec<SimEvent> {
     out
 }
 
-/// `apt install firefox`: a burst of ~50 writes to `/usr/share/applications`
-/// in a few hundred ms, then quiet for the rest of the scenario.
-fn apt_install_burst_scenario() -> Vec<SimEvent> {
+/// An installer dropping ~50 shortcuts into the Start menu in a few hundred
+/// ms, then quiet for the rest of the scenario.
+fn installer_burst_scenario() -> Vec<SimEvent> {
     let mut out = Vec::new();
-    let apps = PathBuf::from("/usr/share/applications");
+    let apps = PathBuf::from("C:/ProgramData/Microsoft/Windows/Start Menu/Programs");
     for i in 0..50 {
         out.push(SimEvent {
             t_ms: 5_000.0 + (i as f64) * 8.0,
             source: Source::Apps,
-            path: apps.join(format!("firefox-{i}.desktop")),
+            path: apps.join(format!("Firefox {i}.lnk")),
             is_noisy: false,
         });
     }
