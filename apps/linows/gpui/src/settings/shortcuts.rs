@@ -49,7 +49,7 @@ const MODIFIER_KEYS: [&str; 6] = [
 
 static TIPS: Hint = Hint::new(&[
     Piece::Key("Tips: t\"word", "web EN/VI/JA translation"),
-    Piece::Key("/kill", "force quit apps"),
+    Piece::Key(":kill", "force quit apps"),
 ]);
 
 #[derive(Clone, Default)]

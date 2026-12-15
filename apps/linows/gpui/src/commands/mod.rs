@@ -338,7 +338,7 @@ impl Commands {
                                     .text_size(px(th.font_size - 1.0))
                                     .line_height(px((th.font_size - 1.0) * LABEL_LINE_HEIGHT))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(format!("/{}", entry.id)),
+                                    .child(crate::modes::command_label(entry.id)),
                             )
                             .child(
                                 div()
@@ -413,7 +413,7 @@ impl Commands {
             .bg(th.selection_fill)
             .font_family(th.mono_family.clone())
             .text_size(px(th.font_size - 1.0))
-            .child(format!("/{}", self.entry().id))
+            .child(crate::modes::command_label(self.entry().id))
     }
 
     /// Where a panel's output goes, under its bar.
@@ -457,11 +457,11 @@ impl Commands {
                     .child(self.pill(th)),
             )
             .child(
-                self.content().child(
-                    div()
-                        .text_color(th.text_muted)
-                        .child(format!("/{} {PENDING_PANEL}", entry.id)),
-                ),
+                self.content()
+                    .child(div().text_color(th.text_muted).child(format!(
+                        "{} {PENDING_PANEL}",
+                        crate::modes::command_label(entry.id)
+                    ))),
             )
     }
 }

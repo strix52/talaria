@@ -12,6 +12,11 @@ use crate::shortcuts::{self, Hint, Piece};
 
 const DISCOVERY: char = '"';
 const COMMAND: char = ':';
+
+/// How a command is named on screen: as it is typed.
+pub fn command_label(id: &str) -> String {
+    format!("{COMMAND}{id}")
+}
 pub const PREFIX_RECENT: &str = "rc\"";
 /// `:files <name>`: every indexed file, where plain search shows a few from
 /// Desktop and Downloads. The engine parses it; it is no panel, so it is

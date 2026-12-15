@@ -117,7 +117,7 @@ pub fn keys(id: &str) -> String {
 fn build() -> Vec<Group> {
     let command_names: Vec<String> = REGULAR_COMMANDS
         .iter()
-        .map(|e| format!("/{}", e.id))
+        .map(|e| crate::modes::command_label(e.id))
         .collect();
     vec![
         Group {
@@ -291,7 +291,7 @@ fn build() -> Vec<Group> {
                     "Enter",
                     "Open the speed test result in your browser",
                 ),
-                Entry::new(CALC_EVALUATE, "Enter", "Copy the result inside /calc"),
+                Entry::new(CALC_EVALUATE, "Enter", "Copy the result inside :calc"),
             ],
         },
     ]
