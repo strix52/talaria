@@ -460,9 +460,9 @@ mod tests {
     /// it cannot read, so the row reads as doing nothing at all.
     #[test]
     fn a_terminal_named_as_an_editor_says_which_key_to_fix() {
-        for terminal in ["alacritty", "ghostty", "konsole", "iTerm2"] {
+        for terminal in ["alacritty", "wt", "Windows Terminal", "wezterm"] {
             assert_eq!(
-                edit(&tools(Some(terminal), None, Some("ghostty")), &file()),
+                edit(&tools(Some(terminal), None, Some("wt")), &file()),
                 Err(Unavailable::NotAnEditor {
                     tool: terminal.into(),
                     key: key::TEXT_EDITOR

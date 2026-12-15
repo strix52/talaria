@@ -16,46 +16,19 @@ pub const TTY_TOOLS: &[&str] = &[
     "vi", "vim", "nvim", "neovim", "hx", "helix", "kak", "kakoune", "nano", "micro", "pico", "ed",
 ];
 
-/// Legacy names are still recognized in existing configurations. Launch arguments
-/// are defined separately by the Windows terminal table.
+/// Terminals that run on Windows, so a terminal declared under an editor key
+/// is named as a mistake. Launch arguments are defined separately by the
+/// Windows terminal table.
 pub const TERMINAL_NAMES: &[&str] = &[
-    "ghostty",
-    "kitty",
-    "foot",
-    "wezterm",
-    "gnome-terminal",
-    "ptyxis",
-    "terminal",
-    "apple terminal",
-    "iterm",
-    "iterm2",
-    "warp",
-    "hyper",
-    "alacritty",
-    "konsole",
-    "xterm",
-    "urxvt",
-    "rxvt",
-    "st",
-    "kgx",
-    "console",
-    "xfce4-terminal",
-    "tilix",
-    "terminator",
-    "rio",
-    "contour",
-    "zutty",
-    "tabby",
-    "guake",
-    "yakuake",
-    "sakura",
-    "lxterminal",
-    "mate-terminal",
-    "qterminal",
-    "deepin-terminal",
-    "cool-retro-term",
     "wt",
     "windows terminal",
+    "alacritty",
+    "wezterm",
+    "warp",
+    "hyper",
+    "tabby",
+    "rio",
+    "contour",
 ];
 
 pub fn surface(tool: &str) -> Surface {
@@ -69,21 +42,15 @@ pub fn surface(tool: &str) -> Surface {
     }
 }
 
-/// A declared name reduced to a catalog key. Case, a trailing `.app`, and a
+/// A declared name reduced to a catalog key. Case, a trailing `.exe`, and a
 /// leading directory are things a user should not have to get right: naming a
-/// specific build (`/opt/homebrew/bin/nvim`) still means nvim.
+/// specific build (`C:\Tools\nvim.exe`) still means nvim.
 pub(crate) fn normalize(tool: &str) -> String {
     let trimmed = tool.trim();
     let name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     let lowered = name.to_ascii_lowercase();
-    APP_SUFFIXES
-        .iter()
-        .find_map(|suffix| lowered.strip_suffix(suffix))
-        .unwrap_or(&lowered)
-        .to_string()
+    lowered.strip_suffix(".exe").unwrap_or(&lowered).to_string()
 }
-
-const APP_SUFFIXES: [&str; 2] = [".app", ".exe"];
 
 #[cfg(test)]
 mod tests {
@@ -107,21 +74,18 @@ mod tests {
     }
 
     /// A terminal is neither: it hosts an editor rather than being one, and a
-    /// name reaching `edit` under an editor key is a misconfiguration Look can
+    /// name reaching `edit` under an editor key is a misconfiguration Talaria can
     /// name instead of launching something that exits on its own argument.
     #[test]
     fn a_terminal_is_told_apart_from_both_kinds_of_editor() {
         let terminals = [
             "alacritty",
             "Alacritty",
-            "/run/current-system/sw/bin/alacritty",
-            "konsole",
-            "xterm",
-            "ghostty",
-            "kitty",
+            r"C:\Program Files\Alacritty\alacritty.exe",
+            "wt",
+            "wt.exe",
+            "Windows Terminal",
             "wezterm",
-            "iTerm2",
-            "Terminal.app",
             "warp",
         ];
         for tool in terminals {
@@ -143,8 +107,8 @@ mod tests {
             "kak",
             "nano",
             "micro",
-            "/opt/homebrew/bin/nvim",
-            "/opt/my tools/nvim",
+            r"C:\Tools\nvim.exe",
+            r"C:\My Tools\nvim",
         ];
         let gui = [
             "zed",
@@ -153,8 +117,8 @@ mod tests {
             "cursor",
             "windsurf",
             "sublime",
-            "xcode",
-            "textmate",
+            "notepad",
+            "notepad++",
             "emacs",
             "something-nobody-has-shipped-yet",
         ];

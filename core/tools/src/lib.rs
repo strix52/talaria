@@ -1,7 +1,7 @@
 //! Preferred tools: how to drive the tools a user named, and how an action plus
 //! an object become one thing the platform can launch.
 //!
-//! The user declares nouns in `~/.talaria/config` (`terminal = ghostty`); this
+//! The user declares nouns in `~/.talaria/config` (`terminal = wt`); this
 //! crate owns the verbs. Nothing here reads a command string out of config, by
 //! design: that is what a source block is for. See `specs/preferred-tools.md`.
 
