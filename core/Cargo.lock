@@ -218,6 +218,7 @@ dependencies = [
 name = "look-matching"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "unicode-normalization",
 ]
 

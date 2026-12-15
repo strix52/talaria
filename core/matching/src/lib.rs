@@ -54,6 +54,14 @@ pub fn fuzzy_score_prepared(query: &PreparedQuery<'_>, title: &str) -> Option<i6
         return Some(1_500 - (t.len() as i64 - q.len() as i64).max(0));
     }
 
+    // Both scorers below accept a title only when the query's characters
+    // appear in it in order, so most titles can be turned away here with a
+    // byte scan before any per-character work. A character subsequence is
+    // always a byte subsequence in UTF-8, so this never rejects a match.
+    if !is_byte_subsequence(q.as_bytes(), t.as_bytes()) {
+        return None;
+    }
+
     // Bounded DP gives better alignment quality for normal launcher queries.
     // Very long queries fall back to greedy to keep worst-case CPU predictable.
     if query.len() > MAX_DP_QUERY_LEN {
@@ -61,6 +69,19 @@ pub fn fuzzy_score_prepared(query: &PreparedQuery<'_>, title: &str) -> Option<i6
     }
 
     fuzzy_score_dp_prepared(query, t)
+}
+
+/// True when every byte of `needle` occurs in `haystack` in order.
+#[inline]
+fn is_byte_subsequence(needle: &[u8], haystack: &[u8]) -> bool {
+    let mut rest = haystack;
+    for &byte in needle {
+        match memchr::memchr(byte, rest) {
+            Some(at) => rest = &rest[at + 1..],
+            None => return false,
+        }
+    }
+    true
 }
 
 fn greedy_subsequence_score(query: &PreparedQuery<'_>, title: &str) -> Option<i64> {
@@ -294,5 +315,80 @@ mod tests {
             dense > sparse,
             "dense ({dense}) should be > sparse ({sparse})"
         );
+    }
+
+    #[test]
+    fn the_prefilter_never_turns_away_a_title_the_scorers_accept() {
+        let titles = [
+            "visual studio code",
+            "Google Chrome",
+            "README.md",
+            "screenshot 2026-12-15.png",
+            "café crème",
+            "naïve résumé.docx",
+            "東京タワー.jpg",
+            "日本語入力",
+            "aaab",
+            "abba",
+            "",
+        ];
+        let queries = [
+            "vsc",
+            "chrome",
+            "rdme",
+            "scrn shot",
+            "cafe",
+            "café",
+            "crème",
+            "résumé",
+            "東京",
+            "タワー",
+            "日本",
+            "本日",
+            "aab",
+            "aaab",
+            "baa",
+            "abab",
+            "z",
+            "é",
+            "ée",
+        ];
+        for query in queries {
+            let prepared = prepare_query(query);
+            for title in titles {
+                let unfiltered = if title == query {
+                    Some(2_000)
+                } else if title.starts_with(query) {
+                    Some(1_500 - (title.len() as i64 - query.len() as i64).max(0))
+                } else {
+                    fuzzy_score_dp_prepared(&prepared, title)
+                };
+                assert_eq!(
+                    fuzzy_score_prepared(&prepared, title),
+                    unfiltered,
+                    "{query:?} in {title:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_prefilter_keeps_long_queries_on_the_greedy_path() {
+        let title = "a".repeat(80) + "b";
+        let query = "a".repeat(70);
+        let prepared = prepare_query(&query);
+        assert_eq!(
+            fuzzy_score_prepared(&prepared, &format!("x{title}")),
+            greedy_subsequence_score(&prepared, &format!("x{title}"))
+        );
+        assert_eq!(fuzzy_score_prepared(&prepared, &"a".repeat(69)), None);
+    }
+
+    #[test]
+    fn byte_subsequence_needs_the_bytes_in_order() {
+        assert!(is_byte_subsequence(b"", b""));
+        assert!(is_byte_subsequence(b"ace", b"abcde"));
+        assert!(!is_byte_subsequence(b"eca", b"abcde"));
+        assert!(!is_byte_subsequence(b"aa", b"a"));
     }
 }
