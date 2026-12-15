@@ -433,8 +433,10 @@ fn presets() -> Vec<Preset> {
             muted: c(184, 196, 222, 1.0),
             panel: c(158, 184, 235, 0.1),
             control: c(168, 194, 240, 0.12),
-            selection: c(102, 153, 255, 0.58),
-            accent: c(112, 184, 255, 1.0),
+            // A light wash and a pale accent: the old 58% blue selection
+            // kept the selected row unreadable at any face Liquid can show.
+            selection: c(102, 153, 255, 0.25),
+            accent: c(160, 210, 255, 1.0),
             semantic: semantic_liquid(),
             on_accent: c(10, 18, 33, 1.0),
             serif: false,
@@ -500,7 +502,7 @@ pub struct Theme {
     pub control_fill: Rgba,
     pub selection_fill: Rgba,
     /// The selection bar's colour: the accent, or the text colour where the
-    /// accent can't read on the selected row.
+    /// accent would need a thicker face to read on the selected row.
     pub selection_mark: Rgba,
     pub border: Rgba,
     pub accent: Rgba,
@@ -653,9 +655,10 @@ impl Theme {
         };
         let tint_rgb = rgba(triplet("ui_tint", tint_fallback), 1.0);
         let tint_opacity = num("ui_tint_opacity", tint_op);
-        // The selection bar is drawn in the accent wherever the accent can
-        // read on the selected row; a theme whose selection is itself a
-        // strong accent fill (Liquid) draws it in the text colour instead.
+        // The selection bar is drawn in the accent unless the accent would
+        // need a thicker face to read on the selected row than the text
+        // colour does (Rosé Pine, Dracula, Kanagawa): then the bar takes the
+        // text colour and the glass stays thinner.
         let floor_with = |mark| {
             glass_floor(
                 tint_rgb,
@@ -666,9 +669,10 @@ impl Theme {
                 mark,
             )
         };
-        let (selection_mark, floor) = match floor_with(preset.accent) {
-            Some(floor) => (preset.accent, Some(floor)),
-            None => (text, floor_with(text)),
+        let (selection_mark, floor) = match (floor_with(preset.accent), floor_with(text)) {
+            (Some(accent), Some(plain)) if plain < accent => (text, Some(plain)),
+            (Some(accent), _) => (preset.accent, Some(accent)),
+            (None, plain) => (text, plain),
         };
         let default_blur_opacity = floor.map_or(1.0, |floor| {
             if tint_opacity <= 0.0 {
@@ -1166,11 +1170,10 @@ mod tests {
     }
 
     /// The selected row's context line and its bar, over the worst desktop
-    /// at each theme's own default face. Liquid's own Tint Opacity (0.78)
-    /// sits under its floor, which caps its face, so it is left out.
+    /// at each theme's own default face.
     #[test]
     fn every_preset_keeps_its_selected_row_readable() {
-        for id in PRESET_IDS.into_iter().filter(|id| *id != "liquid") {
+        for id in PRESET_IDS {
             let th = glass(&[("ui_theme", id)]);
             let desktop = if luminance(th.tint) > 0.5 {
                 Rgba::new(0.0, 0.0, 0.0, 1.0)
@@ -1180,12 +1183,25 @@ mod tests {
             let seen = over(th.card_face(), desktop);
             let selected = over(th.selection_fill, seen);
             let ratio = |ink: Rgba| contrast(over(ink, selected), selected);
-            assert!(ratio(th.text_secondary) >= GLASS_FAINT_CONTRAST, "{id}");
-            assert!(ratio(th.selection_mark) >= GLASS_ACCENT_CONTRAST, "{id}");
+            // A hair under the targets, for rounding between the floor and
+            // the face it sets.
+            assert!(ratio(th.text) >= 4.49, "{id}: title {:.2}", ratio(th.text));
+            assert!(
+                ratio(th.text_secondary) >= 2.99,
+                "{id}: path {:.2}",
+                ratio(th.text_secondary)
+            );
+            assert!(
+                ratio(th.selection_mark) >= 2.99,
+                "{id}: bar {:.2}",
+                ratio(th.selection_mark)
+            );
         }
         assert_eq!(glass(&[]).selection_mark, glass(&[]).accent);
-        let liquid = glass(&[("ui_theme", "liquid")]);
-        assert_eq!(liquid.selection_mark, liquid.text);
+        for id in ["rose-pine", "dracula", "kanagawa"] {
+            let th = glass(&[("ui_theme", id)]);
+            assert_eq!(th.selection_mark, th.text, "{id}");
+        }
     }
 
     #[test]
