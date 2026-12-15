@@ -17,7 +17,7 @@ const VK_MASK: u16 = 0xff;
 const NO_SUCH_KEY: i16 = -1;
 
 /// Windows Terminal, the console host, and editors take plain Ctrl+V.
-pub fn send_paste(_shift: bool) -> bool {
+pub fn send_paste() -> bool {
     let key = paste_key();
     // Typing a modifier the fingers are still on would release it for them.
     let hold_ctrl = !is_down(VK_CONTROL);
