@@ -481,7 +481,7 @@ mod tests {
     fn block_ids_come_out_of_source_rows() {
         assert_eq!(block_id_of("src:branches:main"), Some("branches"));
         assert_eq!(block_id_of("src:branches:|a|main"), Some("branches"));
-        assert_eq!(block_id_of("app:/x.desktop"), None);
+        assert_eq!(block_id_of("app:C:/x.lnk"), None);
         assert_eq!(block_id_of("src::x"), None);
     }
 
@@ -504,10 +504,6 @@ mod tests {
         assert!(launches_new_instance(&row(
             "app",
             "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
-        )));
-        assert!(launches_new_instance(&row(
-            "app",
-            "/usr/share/applications/firefox.desktop"
         )));
         assert!(!launches_new_instance(&row("file", "C:/tools/Build.CMD")));
         assert!(!launches_new_instance(&row("folder", "C:/tools")));

@@ -20,7 +20,8 @@ const WATCHER_REFRESH_COOLDOWN_MS: u64 = 10_000;
 
 /// Exact filenames that the watcher should ignore - OS metadata droppings
 /// that file managers create as a side effect of normal directory access.
-const NOISY_NAMES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini", ".directory"];
+/// `.DS_Store` stays: folders copied from a Mac carry one.
+const NOISY_NAMES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
 
 /// Filename prefixes that signal a transient atomic-save artifact: Office
 /// lockfile (`~$`), Emacs autosave (`.#`), and the vim `.~` family.
@@ -226,7 +227,7 @@ impl AppState {
             return;
         }
 
-        // Apps roots: small directories holding .desktop / .app entries. Safe to
+        // Apps roots: small directories holding Start menu shortcuts. Safe to
         // watch recursively - inode budget is tiny.
         let mut apps_roots: Vec<String> = config.app_scan_roots.clone();
         apps_roots.extend(extra_apps_roots());
@@ -651,7 +652,7 @@ mod tests {
         )));
         assert!(should_mark_dirty(&ev(
             EventKind::Modify(ModifyKind::Name(RenameMode::To)),
-            &["/usr/share/applications/firefox.desktop"],
+            &["C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Firefox.lnk"],
         )));
     }
 
@@ -721,7 +722,6 @@ mod tests {
             ".DS_Store",
             "Thumbs.db",
             "desktop.ini",
-            ".directory",
         ] {
             let p = PathBuf::from(format!("/home/u/Documents/{name}"));
             assert!(is_noisy_path(&p), "expected noisy: {name}");
@@ -753,14 +753,14 @@ mod tests {
     fn path_under_any_matches_root_and_descendants() {
         let roots = vec![
             PathBuf::from("/home/u/Documents"),
-            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("C:/ProgramData/Microsoft/Windows/Start Menu/Programs"),
         ];
         assert!(path_under_any(
             Path::new("/home/u/Documents/report.pdf"),
             &roots
         ));
         assert!(path_under_any(
-            Path::new("/usr/share/applications/firefox.desktop"),
+            Path::new("C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Firefox.lnk"),
             &roots
         ));
         // The root itself counts as "under" (e.g. an event on the watched dir).
