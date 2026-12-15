@@ -2,7 +2,8 @@ use look_engine::BootstrapScope;
 use look_engine::QueryEngine;
 use look_engine::QuickFiles;
 use look_engine::config::RuntimeConfig;
-use notify::event::ModifyKind;
+use look_engine::{FileChanges, file_changes};
+use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,16 @@ const WATCHER_POLL_MS: u64 = 500;
 /// manager) keeps re-dirtying the index. Explicit user-driven refreshes
 /// (window show, force_index_refresh) deliberately bypass this gate.
 const WATCHER_REFRESH_COOLDOWN_MS: u64 = 10_000;
+/// How long the watcher gathers file paths before it writes them, so a burst
+/// (an unzip, a move of many files) lands as one write.
+const APPLY_DEBOUNCE_MS: u64 = 300;
+/// A burst with more paths than this is walked instead: past this many, one
+/// walk costs less than looking at each path.
+const MAX_APPLIED_PATHS: usize = 256;
+/// A summon walks the files again once the last walk is older than this, even
+/// with the watcher running: Windows drops change events when a burst
+/// overflows its buffer, and nothing reports it.
+const FULL_WALK_EVERY_MS: u64 = 10 * 60 * 1000;
 
 /// Exact filenames that the watcher should ignore - OS metadata droppings
 /// that file managers create as a side effect of normal directory access.
@@ -86,6 +97,8 @@ struct WatcherStatePtrs {
     pending_full: usize,
     engine_lock: usize,
     last_refresh_at: usize,
+    last_files_walk: usize,
+    watching: usize,
 }
 
 pub struct AppState {
@@ -100,6 +113,12 @@ pub struct AppState {
     /// Read by the watcher loop to enforce `WATCHER_REFRESH_COOLDOWN_MS`.
     /// `0` means "no refresh has completed yet" - first run is always allowed.
     last_refresh_completed_unix_ms: AtomicU64,
+    /// UNIX millis of the last refresh that walked the files, `0` for none.
+    last_files_walk_unix_ms: AtomicU64,
+    /// The watchers are up on every root, so the files stay current between
+    /// walks. Off, every summon walks again, as before the watcher applied
+    /// events.
+    watching: AtomicBool,
     watcher_control: Mutex<Option<mpsc::Sender<()>>>,
     /// Where plain search may show files from, built from the config on the
     /// first search after a load and kept until the config is read again.
@@ -125,6 +144,8 @@ impl AppState {
             index_refresh_in_progress: AtomicBool::new(false),
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
+            last_files_walk_unix_ms: AtomicU64::new(0),
+            watching: AtomicBool::new(false),
             watcher_control: Mutex::new(None),
             quick_files: RwLock::new(None),
         };
@@ -200,6 +221,38 @@ impl AppState {
         true
     }
 
+    /// The refresh a summon asks for. While the watchers keep files and apps
+    /// current, only the declared sources are read again. Everything is, as
+    /// before, when a change still waits for a walk, when the watchers are
+    /// off, or when the files were last walked [`FULL_WALK_EVERY_MS`] ago.
+    pub fn refresh_on_open(&self) -> bool {
+        let dirty = self.index_change_version.load(Ordering::Acquire)
+            != self.index_cleared_version.load(Ordering::Acquire);
+        if dirty
+            || !self.watching.load(Ordering::Acquire)
+            || walk_due(
+                self.last_files_walk_unix_ms.load(Ordering::Acquire),
+                now_unix_ms(),
+            )
+        {
+            return self.request_index_refresh();
+        }
+        crate::connectors::restart_dead();
+        // A refresh already running reads the sources too.
+        if !self.try_acquire_refresh_slot() {
+            return false;
+        }
+        spawn_refresh_worker(
+            self.ptrs(),
+            BootstrapScope::SOURCES_ONLY,
+            None,
+            true,
+            true,
+            "look: open refresh",
+        );
+        true
+    }
+
     /// Re-reads the declared sources only, for rows a connector pushed.
     /// `false` when another refresh holds the slot, so the caller retries
     /// rather than drops the rows. Dirtiness is left alone: this pass never
@@ -245,6 +298,8 @@ impl AppState {
             pending_full: &self.full_refresh_pending as *const AtomicBool as usize,
             engine_lock: &self.engine as *const RwLock<QueryEngine> as usize,
             last_refresh_at: &self.last_refresh_completed_unix_ms as *const AtomicU64 as usize,
+            last_files_walk: &self.last_files_walk_unix_ms as *const AtomicU64 as usize,
+            watching: &self.watching as *const AtomicBool as usize,
         }
     }
 
@@ -259,12 +314,10 @@ impl AppState {
         let mut apps_roots: Vec<String> = config.app_scan_roots.clone();
         apps_roots.extend(extra_apps_roots());
 
-        // File roots: Documents / Downloads / Desktop and any extras. These can
-        // be huge; recursive watches would chew through `fs.inotify.max_user_watches`
-        // and silently drop deep subdirs. Watched non-recursively - top-level
-        // adds/removes (the common "I just downloaded a thing" case) still
-        // refresh promptly, and the on-show full refresh reconciles deeper
-        // changes.
+        // File roots: Documents / Downloads / Desktop and any extras. Watched
+        // recursively: on Windows that is one handle per root, however deep.
+        // Each path an event names is looked at again and written as the
+        // walk would list it, so a download shows up without a walk.
         let mut file_roots: Vec<String> = config.file_scan_roots.clone();
         file_roots.extend(config.file_scan_extra_roots);
 
@@ -296,11 +349,12 @@ impl AppState {
         // SAFETY: AppState lives for the app's lifetime, so the addresses
         // remain valid for the watcher thread and any reindex worker it spawns.
         thread::spawn(move || {
-            let (change_version, in_progress, last_refresh_at) = unsafe {
+            let (change_version, in_progress, last_refresh_at, watching) = unsafe {
                 (
                     &*(ptrs.change_version as *const AtomicU64),
                     &*(ptrs.in_progress as *const AtomicBool),
                     &*(ptrs.last_refresh_at as *const AtomicU64),
+                    &*(ptrs.watching as *const AtomicBool),
                 )
             };
 
@@ -315,26 +369,39 @@ impl AppState {
                 Err(_) => return,
             };
 
-            for root in &apps_roots {
+            let mut armed = true;
+            for (kind, root) in apps_roots
+                .iter()
+                .map(|root| ("apps", root))
+                .chain(file_roots.iter().map(|root| ("files", root)))
+            {
                 match watcher.watch(Path::new(root), RecursiveMode::Recursive) {
-                    Ok(()) => eprintln!("[watcher] watching apps (recursive): {root}"),
-                    Err(e) => eprintln!("[watcher] failed to watch apps {root}: {e}"),
+                    Ok(()) => eprintln!("[watcher] watching {kind}: {root}"),
+                    Err(e) => {
+                        armed = false;
+                        eprintln!("[watcher] failed to watch {kind} {root}: {e}");
+                    }
                 }
             }
-            for root in &file_roots {
-                match watcher.watch(Path::new(root), RecursiveMode::NonRecursive) {
-                    Ok(()) => eprintln!("[watcher] watching files (non-recursive): {root}"),
-                    Err(e) => eprintln!("[watcher] failed to watch files {root}: {e}"),
-                }
-            }
+            // A root left unwatched would go stale between walks.
+            watching.store(armed, Ordering::Release);
 
             let apps_roots_paths: Vec<PathBuf> = apps_roots.iter().map(PathBuf::from).collect();
             let file_roots_paths: Vec<PathBuf> = file_roots.iter().map(PathBuf::from).collect();
 
             let debounce = std::time::Duration::from_secs(WATCHER_DEBOUNCE_SECS);
+            let apply_debounce = std::time::Duration::from_millis(APPLY_DEBOUNCE_MS);
             let mut last_dirty_at: Option<Instant> = None;
             let mut apps_dirty = false;
             let mut files_dirty = false;
+            // File paths an event named, waiting to be looked at again.
+            let mut pending: Vec<PathBuf> = Vec::new();
+            let mut last_path_at: Option<Instant> = None;
+            let mark_dirty = |label: &str| {
+                let v = change_version.fetch_add(1, Ordering::AcqRel);
+                eprintln!("[watcher] dirty! v={} {label}", v + 1);
+                Instant::now()
+            };
 
             loop {
                 if stop_rx.try_recv().is_ok() {
@@ -348,35 +415,58 @@ impl AppState {
                         // steady stream of ignored events (e.g. `Modify(Data)`
                         // during a long save/download) would starve the debounce
                         // timer and leave the index stale until the stream stops.
-                        if should_mark_dirty(&event) {
-                            let mut matched = false;
-                            for path in &event.paths {
-                                if path_under_any(path, &apps_roots_paths) {
-                                    apps_dirty = true;
-                                    matched = true;
-                                }
-                                if path_under_any(path, &file_roots_paths) {
-                                    files_dirty = true;
-                                    matched = true;
-                                }
-                            }
-                            if matched {
-                                let v = change_version.fetch_add(1, Ordering::AcqRel);
-                                eprintln!(
-                                    "[watcher] dirty! v={} apps={} files={} {:?} {:?}",
-                                    v + 1,
-                                    apps_dirty,
-                                    files_dirty,
-                                    event.kind,
-                                    event.paths
-                                );
-                                last_dirty_at = Some(Instant::now());
-                            }
+                        if should_mark_dirty(&event)
+                            && event
+                                .paths
+                                .iter()
+                                .any(|path| path_under_any(path, &apps_roots_paths))
+                        {
+                            apps_dirty = true;
+                            last_dirty_at = Some(mark_dirty(&format!(
+                                "apps {:?} {:?}",
+                                event.kind, event.paths
+                            )));
+                        }
+                        let paths = file_paths_to_check(&event, &file_roots_paths);
+                        if !paths.is_empty() {
+                            pending.extend(paths);
+                            last_path_at = Some(Instant::now());
                         }
                     }
-                    Ok(Err(_)) => {}
+                    // A watch broke: walk to catch up, and walk on every
+                    // summon from here, as the watch may be gone.
+                    Ok(Err(err)) => {
+                        eprintln!("[watcher] error: {err}");
+                        watching.store(false, Ordering::Release);
+                        apps_dirty = true;
+                        files_dirty = true;
+                        last_dirty_at = Some(mark_dirty("after a watch error"));
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+
+                // The burst is over: write the paths it named, or walk if it
+                // named too many. A refresh holding the slot is waited out.
+                if let Some(t) = last_path_at
+                    && t.elapsed() >= apply_debounce
+                {
+                    if pending.len() > MAX_APPLIED_PATHS {
+                        pending.clear();
+                        last_path_at = None;
+                        files_dirty = true;
+                        last_dirty_at = Some(mark_dirty("files, too many to apply"));
+                    } else if in_progress
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let paths = std::mem::take(&mut pending);
+                        last_path_at = None;
+                        if apply_file_paths(ptrs, &paths) {
+                            files_dirty = true;
+                            last_dirty_at = Some(mark_dirty("files, a folder came in"));
+                        }
+                    }
                 }
 
                 // Debounce expired and something is dirty: spawn a worker so the
@@ -420,6 +510,7 @@ impl AppState {
                     );
                 }
             }
+            watching.store(false, Ordering::Release);
         });
     }
 
@@ -485,13 +576,21 @@ fn run_refresh(
     // SAFETY: `AppState` is owned by the shell and outlives every worker thread,
     // so the addresses smuggled through `WatcherStatePtrs` stay valid.
     let read = {
-        let (engine_lock, change_version, cleared_version, in_progress, last_refresh_at) = unsafe {
+        let (
+            engine_lock,
+            change_version,
+            cleared_version,
+            in_progress,
+            last_refresh_at,
+            last_files_walk,
+        ) = unsafe {
             (
                 &*(ptrs.engine_lock as *const RwLock<QueryEngine>),
                 &*(ptrs.change_version as *const AtomicU64),
                 &*(ptrs.cleared_version as *const AtomicU64),
                 &*(ptrs.in_progress as *const AtomicBool),
                 &*(ptrs.last_refresh_at as *const AtomicU64),
+                &*(ptrs.last_files_walk as *const AtomicU64),
             )
         };
         // RAII slot release. A panic inside the engine/storage layer would
@@ -520,6 +619,9 @@ fn run_refresh(
                     && change_version.load(Ordering::Acquire) == snapshot
                 {
                     cleared_version.store(snapshot, Ordering::Release);
+                }
+                if scope.files {
+                    last_files_walk.store(now_unix_ms(), Ordering::Release);
                 }
                 if scope.is_all() {
                     eprintln!(
@@ -552,6 +654,95 @@ fn run_refresh(
         run_pending_full(ptrs);
     }
     read
+}
+
+/// Writes what the watcher saw to the store and the engine, in place of a
+/// walk. The caller has taken the slot; it is let go here. `true` when a walk
+/// is still needed: a folder came in with something inside it, or the store
+/// refused the write.
+fn apply_file_paths(ptrs: WatcherStatePtrs, paths: &[PathBuf]) -> bool {
+    let needs_walk = {
+        // SAFETY: as in `run_refresh`.
+        let (engine_lock, in_progress) = unsafe {
+            (
+                &*(ptrs.engine_lock as *const RwLock<QueryEngine>),
+                &*(ptrs.in_progress as *const AtomicBool),
+            )
+        };
+        let _slot = RefreshSlotGuard { flag: in_progress };
+        let started_at = Instant::now();
+        let changes = file_changes(&RuntimeConfig::load_cached(), paths);
+        if changes.is_empty() {
+            changes.needs_walk
+        } else {
+            apply_changes(engine_lock, &changes, started_at)
+        }
+    };
+    run_pending_full(ptrs);
+    needs_walk
+}
+
+fn apply_changes(
+    engine_lock: &RwLock<QueryEngine>,
+    changes: &FileChanges,
+    started_at: Instant,
+) -> bool {
+    if let Err(err) = QueryEngine::store_file_changes(default_db_path(), changes) {
+        eprintln!("[watcher] apply failed: {err}");
+        return true;
+    }
+    engine_lock
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .apply_file_changes(changes);
+    eprintln!(
+        "[watcher] applied rows={} gone={} elapsed_ms={}",
+        changes.rows.len(),
+        changes.gone.len(),
+        started_at.elapsed().as_millis()
+    );
+    if let Some(host) = crate::host::host() {
+        host.index_ready();
+    }
+    changes.needs_walk
+}
+
+/// Whether a summon should walk the files again, the last walk having ended
+/// at `last_walk` (`0`: never).
+fn walk_due(last_walk: u64, now: u64) -> bool {
+    last_walk == 0 || now.saturating_sub(last_walk) >= FULL_WALK_EVERY_MS
+}
+
+/// The paths of an event under a file root to look at again. A path that
+/// appeared counts unless it is noise (a swap file, a partial download); one
+/// that went counts even then, so a row the walk once listed for it goes too.
+/// Content and attribute edits change no row.
+fn file_paths_to_check(event: &Event, roots: &[PathBuf]) -> Vec<PathBuf> {
+    let structural = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Any
+            | EventKind::Modify(ModifyKind::Name(_))
+    );
+    if !structural {
+        return Vec::new();
+    }
+    let went = |index: usize| match event.kind {
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => true,
+        // From, then to.
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => index == 0,
+        _ => false,
+    };
+    event
+        .paths
+        .iter()
+        .enumerate()
+        .filter(|(index, path)| {
+            path_under_any(path, roots) && (went(*index) || !is_noisy_path(path))
+        })
+        .map(|(_, path)| path.clone())
+        .collect()
 }
 
 /// Runs the full refresh that `request_index_refresh` queued while the slot was
@@ -813,6 +1004,63 @@ mod tests {
     }
 
     #[test]
+    fn file_events_name_the_paths_to_look_at_again() {
+        let roots = vec![PathBuf::from("C:/Users/u/Downloads")];
+        let paths = |kind: EventKind, paths: &[&str]| -> Vec<String> {
+            file_paths_to_check(&ev(kind, paths), &roots)
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect()
+        };
+        // A download landing, as Windows reports it: the partial file renamed.
+        assert_eq!(
+            paths(
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                &["C:/Users/u/Downloads/a.zip.crdownload"],
+            ),
+            ["C:/Users/u/Downloads/a.zip.crdownload"],
+        );
+        assert_eq!(
+            paths(
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                &["C:/Users/u/Downloads/a.zip"],
+            ),
+            ["C:/Users/u/Downloads/a.zip"],
+        );
+        // A partial file appearing changes nothing yet.
+        assert!(
+            paths(
+                EventKind::Create(CreateKind::File),
+                &["C:/Users/u/Downloads/b.zip.part"],
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            paths(
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &["C:/Users/u/Downloads/c.tmp", "C:/Users/u/Downloads/d.tmp"],
+            ),
+            ["C:/Users/u/Downloads/c.tmp"],
+        );
+        // Writes inside a file, and paths outside the roots, name nothing.
+        assert!(
+            paths(
+                EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+                &["C:/Users/u/Downloads/a.zip"],
+            )
+            .is_empty()
+        );
+        assert!(paths(EventKind::Create(CreateKind::File), &["C:/Temp/x.txt"]).is_empty());
+    }
+
+    #[test]
+    fn a_summon_walks_again_only_when_the_last_walk_is_old() {
+        assert!(walk_due(0, 5), "never walked");
+        assert!(!walk_due(1_000, 1_000 + FULL_WALK_EVERY_MS - 1));
+        assert!(walk_due(1_000, 1_000 + FULL_WALK_EVERY_MS));
+    }
+
+    #[test]
     fn a_full_refresh_asked_during_another_pass_is_queued_not_dropped() {
         let state = AppState {
             engine: RwLock::new(QueryEngine::new(vec![])),
@@ -821,6 +1069,8 @@ mod tests {
             index_refresh_in_progress: AtomicBool::new(true),
             full_refresh_pending: AtomicBool::new(false),
             last_refresh_completed_unix_ms: AtomicU64::new(0),
+            last_files_walk_unix_ms: AtomicU64::new(0),
+            watching: AtomicBool::new(false),
             watcher_control: Mutex::new(None),
             quick_files: RwLock::new(None),
         };
