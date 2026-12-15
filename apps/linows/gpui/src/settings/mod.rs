@@ -71,6 +71,7 @@ const SETTINGS_BLUR_KEY: &str = "settings_blur_multiplier";
 const SETTINGS_BLUR_DEFAULT: f32 = 1.0;
 
 const THEMES: &[Option_] = &[
+    (theme::DEFAULT_THEME, "Glass"),
     ("catppuccin", "Catppuccin"),
     ("tokyo-night", "Tokyo Night"),
     ("rose-pine", "Rose Pine"),

@@ -82,14 +82,11 @@ pub const LABEL_LINE_HEIGHT: f32 = 1.2;
 const SHADOW_OFFSET_Y: f32 = 3.0;
 const SHADOW_BLUR: f32 = 7.0;
 const SHADOW_ALPHA: f32 = 0.25;
-/// The glass edge, inside the border: a thin light rim all round, a brighter
-/// line along the top and a soft glow under it, as light catches a pane.
-const RIM_WIDTH: f32 = 1.0;
-/// White on a dark face. A light face takes a dark rim instead, or the
-/// white one would vanish into it.
-const RIM_ALPHA: f32 = 0.08;
-const RIM_ALPHA_ON_LIGHT: f32 = 0.14;
-const TOP_LINE_ALPHA: f32 = 0.16;
+/// The glass edge, inside the hairline border: a faint line along the top and
+/// a soft glow under it, as light catches a pane. No second rim all round:
+/// with the border it read as a heavy double frame.
+/// White on a dark face; a light face needs it stronger, or it vanishes.
+const TOP_LINE_ALPHA: f32 = 0.1;
 const TOP_LINE_ALPHA_ON_LIGHT: f32 = 0.7;
 const TOP_GLOW_OFFSET_Y: f32 = 10.0;
 const TOP_GLOW_BLUR: f32 = 22.0;
@@ -97,7 +94,9 @@ const TOP_GLOW_ALPHA: f32 = 0.05;
 const TOP_GLOW_ALPHA_ON_LIGHT: f32 = 0.25;
 const DIVIDER_ALPHA: f32 = 0.32;
 
-pub const DEFAULT_THEME: &str = "kanagawa";
+/// Windows 11's dark glass: a neutral near-black face, white text and a
+/// hairline edge, so the frost behind it is what colours the panel.
+pub const DEFAULT_THEME: &str = "glass";
 pub const CUSTOM_THEME: &str = "custom";
 pub const BG_IMAGE_KEY: &str = "ui_bg_image";
 pub const BG_LAYOUT_KEY: &str = "ui_bg_layout";
@@ -119,9 +118,9 @@ const BLUR_OPACITY_KEY: &str = "ui_blur_opacity";
 const OLD_DEFAULT_BLUR_OPACITY: f32 = 0.95;
 /// Where frost shows through, a card's whole face (tint and control fill
 /// together) is Tint Opacity times Blur Opacity. The default aims the face
-/// at about 69%, then rises per theme until the text reads; see
+/// at about 60%, then rises per theme until the text reads; see
 /// [`glass_floor`]. A card with nothing behind it keeps Tint Opacity alone.
-pub const DEFAULT_BLUR_OPACITY: f32 = 0.72;
+pub const DEFAULT_BLUR_OPACITY: f32 = 0.62;
 /// The contrast the default glass keeps against the worst desktop behind it:
 /// white under a dark theme, black under a light one. Body and secondary
 /// text need 4.5:1, the faint hint text 3:1 (WCAG AA). The Acrylic layer
@@ -130,8 +129,9 @@ const GLASS_TEXT_CONTRAST: f32 = 4.5;
 const GLASS_FAINT_CONTRAST: f32 = 3.0;
 pub const DEFAULT_TINT_OPACITY: f32 = 0.96;
 pub const DEFAULT_FONT_OPACITY: f32 = 0.96;
-pub const DEFAULT_BORDER_OPACITY: f32 = 0.5;
-pub const DEFAULT_BORDER_THICKNESS: f32 = 2.0;
+/// A 1 px low-alpha hairline, as Windows 11 draws round a flyout.
+pub const DEFAULT_BORDER_OPACITY: f32 = 0.14;
+pub const DEFAULT_BORDER_THICKNESS: f32 = 1.0;
 pub const DEFAULT_RADIUS_SCALE: f32 = 1.5;
 pub const DEFAULT_INNER_GAP: f32 = 7.0;
 /// "Let the theme decide", the config's spelling of no family.
@@ -276,6 +276,24 @@ fn custom_preset(text: Rgba) -> Preset {
 /// runs once per config load.
 fn presets() -> Vec<Preset> {
     vec![
+        // The text tones sit close to white: on a thin dark face over a bright
+        // desktop, every step down in brightness costs face opacity.
+        Preset {
+            id: "glass",
+            tint: [0.06, 0.06, 0.07],
+            font: [1.0, 1.0, 1.0],
+            border: [1.0, 1.0, 1.0],
+            opacities: Some([DEFAULT_TINT_OPACITY, 1.0, 0.1]),
+            secondary: c(238, 238, 241, 1.0),
+            muted: c(196, 196, 202, 1.0),
+            panel: c(255, 255, 255, 0.03),
+            control: c(255, 255, 255, 0.03),
+            selection: c(255, 255, 255, 0.07),
+            accent: c(96, 205, 255, 1.0),
+            semantic: semantic_dark(),
+            on_accent: c(0, 31, 43, 1.0),
+            serif: false,
+        },
         Preset {
             id: "catppuccin",
             tint: [0.12, 0.12, 0.18],
@@ -769,31 +787,21 @@ impl Theme {
         shadows
     }
 
-    /// The rim and the top highlight, as inset shadows. Each reaches past the
-    /// border by its own width, since the border is painted over them.
-    /// On a light face the rim is dark and the highlight stronger, since a
-    /// faint white line disappears into a pale card.
+    /// The top highlight, as inset shadows. The line reaches one pixel past
+    /// the border, since the border is painted over it. On a light face it
+    /// is stronger, since a faint white line disappears into a pale card.
     pub fn glass_edge(&self) -> Vec<BoxShadow> {
         let white = |alpha: f32| hsla(0.0, 0.0, 1.0, alpha);
-        let (rim, top_line, top_glow) = if self.light_face() {
+        let (top_line, top_glow) = if self.light_face() {
             (
-                hsla(0.0, 0.0, 0.0, RIM_ALPHA_ON_LIGHT),
                 white(TOP_LINE_ALPHA_ON_LIGHT),
                 white(TOP_GLOW_ALPHA_ON_LIGHT),
             )
         } else {
-            (
-                white(RIM_ALPHA),
-                white(TOP_LINE_ALPHA),
-                white(TOP_GLOW_ALPHA),
-            )
+            (white(TOP_LINE_ALPHA), white(TOP_GLOW_ALPHA))
         };
-        let under_border = self.border_thickness + RIM_WIDTH;
         vec![
-            BoxShadow::new(px(0.0), px(0.0), rim)
-                .spread_radius(px(under_border))
-                .inset(),
-            BoxShadow::new(px(0.0), px(under_border), top_line).inset(),
+            BoxShadow::new(px(0.0), px(self.border_thickness + 1.0), top_line).inset(),
             BoxShadow::new(px(0.0), px(TOP_GLOW_OFFSET_Y), top_glow)
                 .blur_radius(px(TOP_GLOW_BLUR))
                 .inset(),
@@ -990,7 +998,8 @@ mod tests {
         theme(&pairs)
     }
 
-    const PRESET_IDS: [&str; 8] = [
+    const PRESET_IDS: [&str; 9] = [
+        "glass",
         "catppuccin",
         "tokyo-night",
         "rose-pine",
@@ -1051,6 +1060,29 @@ mod tests {
     }
 
     #[test]
+    fn the_default_glass_is_the_thinnest_that_reads() {
+        let th = glass(&[]);
+        let face = th.card_face().alpha;
+        assert!(
+            (0.55..=0.7).contains(&face),
+            "the default face is {face:.2}"
+        );
+        for id in PRESET_IDS {
+            assert!(
+                glass(&[("ui_theme", id)]).card_face().alpha >= face - 1e-4,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_frame_is_a_one_pixel_hairline() {
+        let th = theme(&[]);
+        assert_eq!(th.border_thickness, 1.0);
+        assert!(th.border.alpha <= 0.15);
+    }
+
+    #[test]
     fn a_chosen_blur_opacity_sets_the_whole_face() {
         let th = glass(&[("ui_theme", "kanagawa"), (BLUR_OPACITY_KEY, "0.7")]);
         assert!((th.card_face().alpha - DEFAULT_TINT_OPACITY * 0.7).abs() < 1e-4);
@@ -1083,17 +1115,17 @@ mod tests {
     fn a_card_draws_its_glass_edge_inside_and_its_shadow_outside() {
         let th = theme(&[]);
         let shadows = th.card_shadow();
-        assert!(shadows[..3].iter().all(|s| s.inset));
+        assert!(shadows[..2].iter().all(|s| s.inset));
         let drops: Vec<_> = shadows.iter().filter(|s| !s.inset).collect();
         assert_eq!(drops.len(), if th.frosted() { 0 } else { 1 });
-        assert_eq!(th.glass_edge().len(), 3);
+        assert_eq!(th.glass_edge().len(), 2);
     }
 
     #[test]
-    fn the_rim_is_dark_on_a_light_face_and_light_on_a_dark_one() {
-        let rim = |id: &str| glass(&[("ui_theme", id)]).glass_edge()[0].color;
-        assert!(rim("kindle") == hsla(0.0, 0.0, 0.0, RIM_ALPHA_ON_LIGHT).into());
-        assert!(rim("kanagawa") == hsla(0.0, 0.0, 1.0, RIM_ALPHA).into());
+    fn the_highlight_is_stronger_on_a_light_face() {
+        let line = |id: &str| glass(&[("ui_theme", id)]).glass_edge()[0].color;
+        assert!(line("kindle") == hsla(0.0, 0.0, 1.0, TOP_LINE_ALPHA_ON_LIGHT).into());
+        assert!(line("glass") == hsla(0.0, 0.0, 1.0, TOP_LINE_ALPHA).into());
     }
 
     #[test]
