@@ -72,6 +72,7 @@ const SETTINGS_BLUR_DEFAULT: f32 = 1.0;
 
 const THEMES: &[Option_] = &[
     (theme::DEFAULT_THEME, "Glass"),
+    (theme::SYSTEM_THEME, "System"),
     ("catppuccin", "Catppuccin"),
     ("tokyo-night", "Tokyo Night"),
     ("rose-pine", "Rose Pine"),

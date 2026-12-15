@@ -274,7 +274,11 @@ impl Launcher {
         // toned to the tint the theme has now and follows it on later frames.
         let could_frost = blur::can_frost();
         blur::attach_window(window, theme::get().tint_rgb());
-        if blur::can_frost() != could_frost {
+        // The System theme follows a light/dark or accent change made while
+        // Talaria was hidden.
+        let system_moved = theme::system_look_moved()
+            && theme::entries().get("ui_theme").map(String::as_str) == Some(theme::SYSTEM_THEME);
+        if blur::can_frost() != could_frost || system_moved {
             theme::install(Theme::from_config());
         }
 

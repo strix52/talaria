@@ -1,6 +1,7 @@
 //! The look, resolved from `~/.talaria/config`: a preset names the palette, the
 //! `ui_*` keys the user owns override it, and `custom` is the keys alone.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -128,8 +129,7 @@ const OLD_DEFAULT_BLUR_OPACITY: f32 = 0.95;
 pub const DEFAULT_BLUR_OPACITY: f32 = 0.62;
 /// The contrast the default glass keeps against the worst desktop behind it:
 /// white under a dark theme, black under a light one. Body and secondary
-/// text need 4.5:1, the faint hint text 3:1 (WCAG AA). The Acrylic layer
-/// planned next should let the face thin out again.
+/// text need 4.5:1, the faint hint text 3:1 (WCAG AA).
 const GLASS_TEXT_CONTRAST: f32 = 4.5;
 const GLASS_FAINT_CONTRAST: f32 = 3.0;
 /// The accent draws glyphs and the selection bar: graphics, so 3:1.
@@ -314,14 +314,18 @@ fn presets() -> Vec<Preset> {
         Preset {
             id: "catppuccin",
             tint: [0.12, 0.12, 0.18],
-            font: [0.81, 0.8, 0.9],
+            // Near-white tones, as Glass has: the half-opaque grey fill and
+            // the dimmer text kept the face at 0.87, a solid box.
+            font: [0.98, 0.98, 1.0],
             border: [0.58, 0.58, 0.65],
             opacities: None,
-            secondary: c(200, 206, 224, 1.0),
-            muted: c(180, 187, 210, 0.82),
+            secondary: c(232, 236, 250, 1.0),
+            muted: c(200, 207, 230, 0.82),
             panel: c(49, 50, 68, 0.5),
-            control: c(69, 71, 90, 0.5),
-            selection: c(88, 91, 112, 0.4),
+            control: c(205, 214, 244, 0.04),
+            // Catppuccin blue: the old grey wash sat 1.07:1 from the row
+            // beside it over a white desktop.
+            selection: c(137, 180, 250, 0.22),
             accent: c(137, 180, 250, 1.0),
             semantic: semantic_dark(),
             on_accent: c(30, 30, 46, 1.0),
@@ -361,15 +365,17 @@ fn presets() -> Vec<Preset> {
         },
         Preset {
             id: "gruvbox",
-            tint: [0.16, 0.16, 0.16],
-            font: [0.93, 0.89, 0.79],
+            // Gruvbox's hard background and brighter cream tones: the grey
+            // background and brown fill kept the face at 0.83.
+            tint: [0.11, 0.12, 0.13],
+            font: [1.0, 0.97, 0.9],
             border: [0.92, 0.86, 0.7],
             opacities: None,
-            secondary: c(222, 204, 163, 1.0),
-            muted: c(184, 163, 122, 0.78),
+            secondary: c(244, 232, 200, 1.0),
+            muted: c(216, 200, 160, 0.78),
             panel: c(36, 28, 23, 0.38),
-            control: c(54, 43, 33, 0.34),
-            selection: c(189, 138, 66, 0.28),
+            control: c(251, 241, 199, 0.04),
+            selection: c(250, 189, 47, 0.18),
             accent: c(219, 184, 102, 1.0),
             semantic: semantic_dark(),
             on_accent: c(30, 30, 46, 1.0),
@@ -436,7 +442,9 @@ fn presets() -> Vec<Preset> {
             // A light wash and a pale accent: the old 58% blue selection
             // kept the selected row unreadable at any face Liquid can show.
             selection: c(102, 153, 255, 0.25),
-            accent: c(160, 210, 255, 1.0),
+            // Pale enough that the bar reads 3.3:1 on the selected row, not
+            // a hair over 3.
+            accent: c(176, 220, 255, 1.0),
             semantic: semantic_liquid(),
             on_accent: c(10, 18, 33, 1.0),
             serif: false,
@@ -446,13 +454,167 @@ fn presets() -> Vec<Preset> {
 
 static PRESETS: LazyLock<Vec<Preset>> = LazyLock::new(presets);
 
-/// `id`'s preset, the default's for an unknown id.
-fn preset(id: &str) -> &'static Preset {
-    PRESETS
+/// `id`'s preset, the default's for an unknown id. System is built from
+/// what Windows says now.
+fn preset(id: &str) -> Cow<'static, Preset> {
+    if id == SYSTEM_THEME {
+        return Cow::Owned(system_preset(system_look()));
+    }
+    Cow::Borrowed(
+        PRESETS
+            .iter()
+            .find(|p| p.id == id)
+            .or_else(|| PRESETS.iter().find(|p| p.id == DEFAULT_THEME))
+            .expect("the default preset exists"),
+    )
+}
+
+/// Follows Windows: its light or dark app mode and its accent colour.
+pub const SYSTEM_THEME: &str = "system";
+
+/// What Windows says about its look: light or dark apps, and the accent
+/// with the shades it derives from it, in the order the System theme tries
+/// them (the accent, then three steps paler on dark or darker on light).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemLook {
+    pub light: bool,
+    pub accents: [[u8; 3]; 4],
+}
+
+/// Windows 11's own default accent, darkened for light mode (#005FB8):
+/// where Windows gives no shade that reads.
+const SYSTEM_LIGHT_ACCENT: (u8, u8, u8) = (0, 95, 184);
+
+static SYSTEM_LOOK: RwLock<Option<SystemLook>> = RwLock::new(None);
+
+/// The look as last read, read now if never.
+fn system_look() -> Option<SystemLook> {
+    if let Some(look) = *SYSTEM_LOOK.read().unwrap_or_else(|p| p.into_inner()) {
+        return Some(look);
+    }
+    let look = read_system_look();
+    *SYSTEM_LOOK.write().unwrap_or_else(|p| p.into_inner()) = look;
+    look
+}
+
+/// Reads the look again and says whether it moved since the last read, so
+/// a summon can follow a mode or accent change made while Talaria was hidden.
+pub fn system_look_moved() -> bool {
+    let look = read_system_look();
+    let mut last = SYSTEM_LOOK.write().unwrap_or_else(|p| p.into_inner());
+    let moved = last.is_some() && *last != look;
+    *last = look;
+    moved
+}
+
+fn read_system_look() -> Option<SystemLook> {
+    use windows::UI::ViewManagement::{UIColorType, UISettings};
+    let settings = UISettings::new().ok()?;
+    let rgb = |kind| {
+        settings
+            .GetColorValue(kind)
+            .ok()
+            .map(|colour| [colour.R, colour.G, colour.B])
+    };
+    // Windows paints app backgrounds white in light mode and black in dark.
+    let [r, g, b] = rgb(UIColorType::Background)?;
+    let light = u32::from(r) + u32::from(g) + u32::from(b) > 3 * 128;
+    let shades = if light {
+        [
+            UIColorType::AccentDark1,
+            UIColorType::AccentDark2,
+            UIColorType::AccentDark3,
+        ]
+    } else {
+        [
+            UIColorType::AccentLight1,
+            UIColorType::AccentLight2,
+            UIColorType::AccentLight3,
+        ]
+    };
+    Some(SystemLook {
+        light,
+        accents: [
+            rgb(UIColorType::Accent)?,
+            rgb(shades[0])?,
+            rgb(shades[1])?,
+            rgb(shades[2])?,
+        ],
+    })
+}
+
+/// The System palette: dark glass as Glass draws it, or Windows 11's light
+/// glass with a dark rim, each with the first shade of the Windows accent
+/// that reads without thickening the glass more than any other shade. With
+/// no look (Windows did not answer), plain Glass under the System name.
+fn system_preset(look: Option<SystemLook>) -> Preset {
+    let glass = PRESETS
         .iter()
-        .find(|p| p.id == id)
-        .or_else(|| PRESETS.iter().find(|p| p.id == DEFAULT_THEME))
-        .expect("the default preset exists")
+        .find(|p| p.id == DEFAULT_THEME)
+        .expect("the default preset exists");
+    let Some(look) = look else {
+        return Preset {
+            id: SYSTEM_THEME,
+            ..glass.clone()
+        };
+    };
+    let mut preset = if look.light {
+        Preset {
+            id: SYSTEM_THEME,
+            tint: [0.96, 0.96, 0.97],
+            font: [0.0, 0.0, 0.0],
+            border: [0.0, 0.0, 0.0],
+            opacities: None,
+            secondary: c(60, 60, 60, 1.0),
+            muted: c(100, 100, 100, 1.0),
+            panel: c(255, 255, 255, 0.5),
+            control: c(255, 255, 255, 0.05),
+            selection: c(0, 0, 0, 0.1),
+            accent: c(
+                SYSTEM_LIGHT_ACCENT.0,
+                SYSTEM_LIGHT_ACCENT.1,
+                SYSTEM_LIGHT_ACCENT.2,
+                1.0,
+            ),
+            semantic: semantic_paper(),
+            on_accent: c(255, 255, 255, 1.0),
+            serif: false,
+        }
+    } else {
+        Preset {
+            id: SYSTEM_THEME,
+            ..glass.clone()
+        }
+    };
+    let font_op = preset
+        .opacities
+        .map_or(DEFAULT_FONT_OPACITY, |opacities| opacities[1]);
+    let text = Rgba::new(preset.font[0], preset.font[1], preset.font[2], font_op);
+    let tint = Rgba::new(preset.tint[0], preset.tint[1], preset.tint[2], 1.0);
+    let floor = |accent: Rgba| {
+        glass_floor(
+            tint,
+            preset.control,
+            [text, opaque(preset.secondary), opaque(preset.muted)],
+            preset.selection,
+            accent,
+            accent,
+        )
+    };
+    // min_by keeps the first of equals, so the shade nearest the accent wins
+    // a tie.
+    if let Some(accent) = look
+        .accents
+        .iter()
+        .map(|&[r, g, b]| c(r, g, b, 1.0))
+        .filter_map(|accent| floor(accent).map(|floor| (accent, floor)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(accent, _)| accent)
+    {
+        preset.accent = accent;
+        preset.on_accent = on_fill(accent);
+    }
+    preset
 }
 
 /// How `ui_bg_image` fills the window, the webview's `background-size`.
@@ -644,7 +806,7 @@ impl Theme {
         let preset = if id == CUSTOM_THEME {
             custom_preset(text)
         } else {
-            preset.clone()
+            preset.into_owned()
         };
         // On glass the faint tones are drawn at full strength: whatever
         // shows through the card already takes contrast from them.
@@ -1220,7 +1382,9 @@ mod tests {
     fn every_preset_still_has_a_readable_floor() {
         for id in PRESET_IDS {
             let preset = preset(id);
-            let text = Rgba::new(preset.font[0], preset.font[1], preset.font[2], 1.0);
+            // The text as the app draws it, at the preset's own opacity.
+            let font_op = preset.opacities.map_or(DEFAULT_FONT_OPACITY, |o| o[1]);
+            let text = Rgba::new(preset.font[0], preset.font[1], preset.font[2], font_op);
             let floor_with = |mark| {
                 glass_floor(
                     Rgba::new(preset.tint[0], preset.tint[1], preset.tint[2], 1.0),
@@ -1236,6 +1400,97 @@ mod tests {
                     .or_else(|| floor_with(text))
                     .is_some(),
                 "{id}"
+            );
+        }
+    }
+
+    const BLUE_DARK: SystemLook = SystemLook {
+        light: false,
+        accents: [
+            [0, 120, 212],
+            [66, 156, 227],
+            [118, 185, 237],
+            [166, 216, 255],
+        ],
+    };
+    const BLUE_LIGHT: SystemLook = SystemLook {
+        light: true,
+        accents: [[0, 120, 212], [0, 90, 158], [0, 66, 117], [0, 38, 66]],
+    };
+    /// No shade of it reads on light glass at any face.
+    const YELLOW_LIGHT: SystemLook = SystemLook {
+        light: true,
+        accents: [[255, 255, 0]; 4],
+    };
+
+    #[test]
+    fn the_system_theme_takes_the_windows_shade_that_reads_soonest() {
+        let dark = system_preset(Some(BLUE_DARK));
+        assert_eq!(dark.accent, c(166, 216, 255, 1.0));
+        assert_eq!(dark.tint, preset(DEFAULT_THEME).tint);
+        let light = system_preset(Some(BLUE_LIGHT));
+        // Dark2 reads at the same face as Dark1; the first of equals wins.
+        assert_eq!(light.accent, c(0, 90, 158, 1.0));
+        assert!(luminance(Rgba::new(light.tint[0], light.tint[1], light.tint[2], 1.0)) > 0.5);
+        assert_eq!(light.border, [0.0; 3]);
+        let yellow = system_preset(Some(YELLOW_LIGHT));
+        let (r, g, b) = SYSTEM_LIGHT_ACCENT;
+        assert_eq!(yellow.accent, c(r, g, b, 1.0));
+        assert_eq!(system_preset(None).accent, preset(DEFAULT_THEME).accent);
+    }
+
+    /// The whole System theme, light and dark, over the worst desktop for
+    /// each: the face stays glass and every tone and the selected row read.
+    #[test]
+    fn the_system_theme_reads_in_light_and_dark() {
+        for look in [BLUE_DARK, BLUE_LIGHT, YELLOW_LIGHT] {
+            *SYSTEM_LOOK.write().unwrap() = Some(look);
+            let th = glass(&[("ui_theme", SYSTEM_THEME)]);
+            assert_eq!(luminance(th.tint) > 0.5, look.light);
+            let face = th.card_face();
+            assert!(
+                (0.55..=0.9).contains(&face.alpha),
+                "{look:?}: {:.2}",
+                face.alpha
+            );
+            let desktop = if look.light {
+                Rgba::new(0.0, 0.0, 0.0, 1.0)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 1.0)
+            };
+            let seen = over(face, desktop);
+            let selected = over(th.selection_fill, seen);
+            let on = |ink: Rgba, under: Rgba| contrast(over(ink, under), under);
+            assert!(on(th.text, seen) >= 4.49, "{look:?}");
+            assert!(on(th.text_secondary, seen) >= 4.49, "{look:?}");
+            assert!(on(th.text_muted, seen) >= 2.99, "{look:?}");
+            assert!(on(th.accent, seen) >= 2.99, "{look:?}");
+            assert!(on(th.text, selected) >= 4.49, "{look:?}");
+            assert!(on(th.selection_mark, selected) >= 2.99, "{look:?}");
+        }
+    }
+
+    /// Catppuccin and Gruvbox thin out with their brighter tones, and every
+    /// selected row stands apart from the rows beside it over a white
+    /// desktop (Catppuccin's sat at 1.07:1; it now clears Glass's 1.3).
+    #[test]
+    fn every_dark_preset_selection_stands_out_and_catppuccin_and_gruvbox_thinned() {
+        for (id, most) in [("catppuccin", 0.8), ("gruvbox", 0.8)] {
+            let face = glass(&[("ui_theme", id)]).card_face().alpha;
+            assert!(face <= most, "{id}: {face:.2}");
+        }
+        for id in PRESET_IDS {
+            let th = glass(&[("ui_theme", id)]);
+            if luminance(th.tint) > 0.5 {
+                continue;
+            }
+            let seen = over(th.card_face(), Rgba::new(1.0, 1.0, 1.0, 1.0));
+            let selected = over(th.selection_fill, seen);
+            let need = if id == "catppuccin" { 1.3 } else { 1.15 };
+            assert!(
+                contrast(selected, seen) >= need,
+                "{id}: {:.2}",
+                contrast(selected, seen)
             );
         }
     }
