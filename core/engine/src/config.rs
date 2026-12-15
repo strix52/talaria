@@ -629,12 +629,12 @@ file_manager=\n\
 \
 # Search aliases (apps + System Settings). Format: alias_<keyword>=Term1|Term2|Term3\n\
 # Entries that do not exist on this PC do not match.\n\
-alias_note=Notion|Obsidian|Notes|Apple Notes|Bear|Logseq|OneNote|Microsoft OneNote|Sticky Notes|Joplin\n\
-alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Xcode|Zed|Visual Studio|Notepad++|Sublime Text\n\
-alias_term=Terminal|iTerm|iTerm2|Ghostty|WezTerm|Alacritty|Kitty|Warp|Windows Terminal|PowerShell|Command Prompt|wsl\n\
-alias_chat=Slack|Discord|Telegram|Messages|Microsoft Teams|Teams|WhatsApp|Signal|Zoom\n\
+alias_note=Notion|Obsidian|Notes|Logseq|OneNote|Microsoft OneNote|Sticky Notes|Joplin\n\
+alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Zed|Visual Studio|Notepad++|Sublime Text\n\
+alias_term=Terminal|Ghostty|WezTerm|Alacritty|Warp|Windows Terminal|PowerShell|Command Prompt|wsl\n\
+alias_chat=Slack|Discord|Telegram|Microsoft Teams|Teams|WhatsApp|Signal|Zoom\n\
 alias_music=Spotify|Apple Music|Music|YouTube Music|VLC|Windows Media Player|foobar2000\n\
-alias_brow=Safari|Arc|Google Chrome|Chrome|Firefox|Brave|Microsoft Edge|Edge|Brave Browser|Vivaldi|Opera\n"
+alias_brow=Arc|Google Chrome|Chrome|Firefox|Brave|Microsoft Edge|Edge|Brave Browser|Vivaldi|Opera\n"
     )
 }
 
@@ -664,8 +664,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
             "notion",
             "obsidian",
             "notes",
-            "apple notes",
-            "bear",
             "logseq",
             "onenote",
             "microsoft onenote",
@@ -687,7 +685,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
             "pycharm",
             "webstorm",
             "neovim",
-            "xcode",
             "zed",
             "visual studio",
             "notepad++",
@@ -701,12 +698,9 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
         "term".to_string(),
         vec![
             "terminal",
-            "iterm",
-            "iterm2",
             "ghostty",
             "wezterm",
             "alacritty",
-            "kitty",
             "warp",
             "windows terminal",
             "powershell",
@@ -723,7 +717,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
             "slack",
             "discord",
             "telegram",
-            "messages",
             "microsoft teams",
             "teams",
             "whatsapp",
@@ -752,7 +745,6 @@ fn default_search_aliases() -> HashMap<String, Vec<String>> {
     aliases.insert(
         "brow".to_string(),
         vec![
-            "safari",
             "arc",
             "google chrome",
             "chrome",
@@ -1679,16 +1671,42 @@ mod tests {
     #[test]
     fn default_config_contents_include_alias_entries() {
         let contents = default_config_contents();
-        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Apple Notes|Bear|Logseq"));
+        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Logseq|OneNote"));
         assert!(contents
-            .contains("alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Xcode|Zed"));
+            .contains("alias_code=Visual Studio Code|VSCode|Cursor|Windsurf|IntelliJ IDEA|PyCharm|WebStorm|Neovim|Zed"));
         assert!(
             contents
-                .contains("alias_term=Terminal|iTerm|iTerm2|Ghostty|WezTerm|Alacritty|Kitty|Warp")
+                .contains("alias_term=Terminal|Ghostty|WezTerm|Alacritty|Warp|Windows Terminal")
         );
-        assert!(contents.contains("alias_chat=Slack|Discord|Telegram|Messages"));
+        assert!(contents.contains("alias_chat=Slack|Discord|Telegram|Microsoft Teams"));
         assert!(contents.contains("alias_music=Spotify|Apple Music|Music"));
-        assert!(contents.contains("alias_brow=Safari|Arc|Google Chrome|Chrome|Firefox|Brave"));
+        assert!(contents.contains("alias_brow=Arc|Google Chrome|Chrome|Firefox|Brave"));
+    }
+
+    #[test]
+    fn default_aliases_name_no_macos_only_apps() {
+        let contents = default_config_contents();
+        let defaults = default_search_aliases();
+        for mac in [
+            "Apple Notes",
+            "Bear",
+            "Xcode",
+            "iTerm",
+            "Kitty",
+            "Messages",
+            "Safari",
+        ] {
+            let term = mac.to_lowercase();
+            assert!(
+                !contents.lines().any(|line| line.starts_with("alias_")
+                    && line.split(['=', '|']).any(|name| name == mac)),
+                "{mac} in the config template"
+            );
+            assert!(
+                defaults.values().all(|names| !names.contains(&term)),
+                "{mac} in the built-in aliases"
+            );
+        }
     }
 
     #[test]
@@ -1798,7 +1816,7 @@ mod tests {
 
         assert!(contents.contains("app_scan_depth=9"));
         assert!(contents.contains("app_scan_roots=/Applications\n"));
-        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Apple Notes|Bear|Logseq"));
+        assert!(contents.contains("alias_note=Notion|Obsidian|Notes|Logseq|OneNote"));
         assert!(contents.contains("query_retention_seconds=5"));
         assert_eq!(
             contents.matches("app_scan_depth=").count(),
