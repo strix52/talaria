@@ -109,8 +109,8 @@ const BLUR_STYLE_HINTS: [&str; 3] = [
     "Translucent with blur",
     "Lightest acrylic",
 ];
-/// The blur opacity each style brings along.
-const BLUR_STYLE_OPACITY: [f32; 3] = [0.95, 0.8, 0.6];
+/// The blur opacity each style brings along, lightest last.
+const BLUR_STYLE_OPACITY: [f32; 3] = [theme::DEFAULT_BLUR_OPACITY, 0.5, 0.35];
 const BLUR_STYLE_DEFAULT: usize = 0;
 
 /// A switch's config spelling.
@@ -217,7 +217,12 @@ static TINT: [Slider; 4] = [
         Slot::TintOpacity,
     ),
 ];
-static BLUR_OPACITY: Slider = unit(BLUR_OPACITY_KEY, "Blur Opacity", 0.95, Slot::Plain);
+static BLUR_OPACITY: Slider = unit(
+    BLUR_OPACITY_KEY,
+    "Blur Opacity",
+    theme::DEFAULT_BLUR_OPACITY,
+    Slot::Plain,
+);
 static SETTINGS_BLUR: Slider = Slider {
     key: SETTINGS_BLUR_KEY,
     label: "Settings Blur",

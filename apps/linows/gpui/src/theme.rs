@@ -83,6 +83,14 @@ pub const LABEL_LINE_HEIGHT: f32 = 1.2;
 const SHADOW_OFFSET_Y: f32 = 3.0;
 const SHADOW_BLUR: f32 = 7.0;
 const SHADOW_ALPHA: f32 = 0.25;
+/// The glass edge, inside the border: a thin light rim all round, a brighter
+/// line along the top and a soft glow under it, as light catches a pane.
+const RIM_WIDTH: f32 = 1.0;
+const RIM_ALPHA: f32 = 0.08;
+const TOP_LINE_ALPHA: f32 = 0.16;
+const TOP_GLOW_OFFSET_Y: f32 = 10.0;
+const TOP_GLOW_BLUR: f32 = 22.0;
+const TOP_GLOW_ALPHA: f32 = 0.05;
 const DIVIDER_ALPHA: f32 = 0.32;
 
 pub const DEFAULT_THEME: &str = "kanagawa";
@@ -104,8 +112,10 @@ const HINTS_KEY: &str = "hints_enabled";
 /// `search_placeholder=` or no line at all shows none.
 const PLACEHOLDER_KEY: &str = "search_placeholder";
 const BLUR_OPACITY_KEY: &str = "ui_blur_opacity";
-/// High Contrast's, the default blur style.
-const DEFAULT_BLUR_OPACITY: f32 = 0.95;
+/// Mica's, the default blur style. Tint Opacity is multiplied by it only
+/// where frost shows through, so a frosted card's tint lands near 62% and
+/// the glass reads, while a card with nothing behind it stays at 96%.
+pub const DEFAULT_BLUR_OPACITY: f32 = 0.65;
 pub const DEFAULT_TINT_OPACITY: f32 = 0.96;
 pub const DEFAULT_FONT_OPACITY: f32 = 0.96;
 pub const DEFAULT_BORDER_OPACITY: f32 = 0.5;
@@ -698,19 +708,37 @@ impl Theme {
         }
     }
 
-    /// Off under a compositor blur: any shadow pixel in a gap would be frosted
-    /// with it (shadow or blur, not both, as the macOS material).
+    /// A card's shadows: the glass edge inside it, and a drop shadow under
+    /// it. The drop shadow is off under a compositor blur: any shadow pixel
+    /// in a gap would be frosted with it (shadow or blur, not both).
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
-        if self.frosted() {
-            return Vec::new();
+        let mut shadows = self.glass_edge();
+        if !self.frosted() {
+            shadows.push(BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, SHADOW_ALPHA).into(),
+                offset: point(px(0.0), px(SHADOW_OFFSET_Y)),
+                blur_radius: px(SHADOW_BLUR),
+                spread_radius: px(0.0),
+                inset: false,
+            });
         }
-        vec![BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, SHADOW_ALPHA).into(),
-            offset: point(px(0.0), px(SHADOW_OFFSET_Y)),
-            blur_radius: px(SHADOW_BLUR),
-            spread_radius: px(0.0),
-            inset: false,
-        }]
+        shadows
+    }
+
+    /// The rim and the top highlight, as inset shadows. Each reaches past the
+    /// border by its own width, since the border is painted over them.
+    pub fn glass_edge(&self) -> Vec<BoxShadow> {
+        let light = |alpha: f32| hsla(0.0, 0.0, 1.0, alpha);
+        let under_border = self.border_thickness + RIM_WIDTH;
+        vec![
+            BoxShadow::new(px(0.0), px(0.0), light(RIM_ALPHA))
+                .spread_radius(px(under_border))
+                .inset(),
+            BoxShadow::new(px(0.0), px(under_border), light(TOP_LINE_ALPHA)).inset(),
+            BoxShadow::new(px(0.0), px(TOP_GLOW_OFFSET_Y), light(TOP_GLOW_ALPHA))
+                .blur_radius(px(TOP_GLOW_BLUR))
+                .inset(),
+        ]
     }
 }
 
