@@ -594,10 +594,6 @@ fn main() {
             );
             std::process::exit(2);
         }
-        engine_modes::Launch::UnavailableMode(name) => {
-            eprintln!("talaria: mode \"{name}\" is not available on this platform");
-            std::process::exit(2);
-        }
         _ => {}
     }
     // What a second launch hands the running one over the control socket.
