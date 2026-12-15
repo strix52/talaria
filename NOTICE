@@ -6,5 +6,6 @@ copyright. Ayush Raj began modifying Look for Talaria in December 2026.
 
 Talaria bundles the OpenMono Kinky font from OpenMono by Anomaly
 (https://github.com/anomalyco/openmono), licensed under the SIL Open Font
-License 1.1. The license is in apps/linows/gpui/fonts/OpenMonoKinky/OFL.txt
+License 1.1. Talaria ships a subset with the ligatures removed, made by
+scripts/subset-mono-font.sh. The license is in apps/linows/gpui/fonts/OpenMonoKinky/OFL.txt
 and is installed next to the app as OFL-OpenMonoKinky.txt.
