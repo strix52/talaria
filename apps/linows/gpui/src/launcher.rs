@@ -2128,7 +2128,15 @@ impl Launcher {
                         .text_size(px(th.font_size)),
                 )
             })
-            .child(search_field(self.input.clone(), placeholder))
+            .child(
+                // What they type reads in the mono face, like the rest of
+                // Talaria's text that is typed or copied.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(th.mono_family.clone())
+                    .child(search_field(self.input.clone(), placeholder)),
+            )
             .children(strip);
 
         // The bar rises in place, so its slot is fixed and the body below

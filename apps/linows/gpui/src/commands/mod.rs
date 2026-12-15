@@ -374,7 +374,13 @@ impl Commands {
     /// the `/name` pill.
     fn input_bar(&self, placeholder: &'static str, th: &Theme) -> Div {
         self.bar(th)
-            .child(search_field(self.input.clone(), placeholder))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(th.mono_family.clone())
+                    .child(search_field(self.input.clone(), placeholder)),
+            )
             .child(self.pill(th))
     }
 
