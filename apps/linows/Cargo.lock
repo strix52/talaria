@@ -3294,7 +3294,7 @@ checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linows-backend"
-version = "0.7.6"
+version = "0.1.0"
 dependencies = [
  "arboard",
  "base64",
@@ -5906,7 +5906,7 @@ dependencies = [
 
 [[package]]
 name = "talaria"
-version = "0.7.6"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",

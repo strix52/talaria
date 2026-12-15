@@ -19,7 +19,7 @@ The executable is `apps\linows\target\release\talaria.exe`. To build an
 installer, install NSIS and run the following command from the repository root.
 
 ```cmd
-makensis /DVERSION=0.7.6 /DBINARY=apps\linows\target\release\talaria.exe packaging\windows\look.nsi
+makensis /DVERSION=0.1.0 /DBINARY=apps\linows\target\release\talaria.exe packaging\windows\look.nsi
 ```
 
 ## Development builds
@@ -29,7 +29,7 @@ Build without `--release` to get a debug executable. Debug builds use
 
 ## Release packages
 
-Pushing a SemVer tag such as `v0.7.6` runs the Windows release workflow. It attaches the installer and SHA-256 checksums to the tagged
+Pushing a SemVer tag such as `v0.1.0` runs the Windows release workflow. It attaches the installer and SHA-256 checksums to the tagged
 GitHub release. GitHub provides source archives for the same tag.
 
 A manual workflow run builds downloadable Actions artifacts. Select

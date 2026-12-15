@@ -43,8 +43,19 @@ Talaria goes the other way. It does search and a few commands, and it opens inst
 
 ## Install
 
-No installer is published yet. [Build from source](#build-from-source) for now.
-Releases will ship an x64 installer with SHA-256 checksums.
+Download `Talaria_<version>_x64-setup.exe` from the [latest release](https://github.com/strix52/talaria/releases/latest) and run it.
+It installs for your user only, so it needs no admin rights. Windows x64 only.
+
+> [!IMPORTANT]
+> The installer is not code-signed yet, so Windows SmartScreen warns about an unknown publisher.
+> Click **More info**, then **Run anyway**. To check the download, compare its SHA-256 with the
+> `Talaria-<version>-windows-checksums.txt` file in the same release:
+>
+> ```powershell
+> Get-FileHash .\Talaria_0.1.0_x64-setup.exe -Algorithm SHA256
+> ```
+>
+> If you would rather not run an unsigned installer, [build from source](#build-from-source).
 
 Talaria starts at login by default. Turn that off in **Settings → Advanced**.
 
@@ -129,6 +140,15 @@ cargo build --release --locked --manifest-path apps/linows/Cargo.toml -p talaria
 ```
 
 The binary is `apps\linows\target\release\talaria.exe`.
+
+## Status
+
+Talaria is early (0.x). Expect rough edges.
+
+- **Windows 10 is untested.** Talaria is built and tested on Windows 11. If you run Windows 10,
+  please [open an issue](https://github.com/strix52/talaria/issues/new/choose) and say whether it works.
+- The speed test panel has known layout bugs: long server names overlap the next row, and the
+  details column can cut off. They are cosmetic and will be fixed in a later release.
 
 ## Contributing
 
