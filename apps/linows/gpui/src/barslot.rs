@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use gpui::{
-    Animation, AnimationExt, Context, Div, FontWeight, SharedString, div, img, prelude::*, px, svg,
-};
+use gpui::{Animation, AnimationExt, Context, Div, SharedString, div, img, prelude::*, px, svg};
 use linows_backend::config::{self, ConfigUpdate};
 use linows_backend::look_engine::bar_slot::{self, BarSlot};
 use linows_backend::{launch, search};
@@ -458,7 +456,6 @@ fn key_badge(key: u8, th: &Theme) -> Div {
         .border_color(theme::mix(th.text, th.border, 0.45))
         .font_family(th.mono_family.clone())
         .text_size(px(BADGE_FONT))
-        .font_weight(FontWeight::BOLD)
         .text_color(th.text)
         .child(SharedString::from(key.to_string()))
 }

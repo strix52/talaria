@@ -5,7 +5,7 @@
 use std::sync::{LazyLock, Mutex};
 
 use gpui::prelude::*;
-use gpui::{Div, FontWeight, SharedString, div, px};
+use gpui::{Div, SharedString, div, px};
 
 use crate::bindings;
 use crate::modes::{self, REGULAR_COMMANDS};
@@ -377,9 +377,7 @@ pub fn filter_capsule(label: impl Into<SharedString>, on: bool, th: &Theme) -> D
             if on {
                 let mut wash = th.accent;
                 wash.alpha = FILTER_SELECTED_ALPHA;
-                el.bg(wash)
-                    .text_color(th.text)
-                    .font_weight(FontWeight::SEMIBOLD)
+                el.bg(wash).text_color(th.text)
             } else {
                 el.bg(th.control_fill)
                     .text_color(th.text_muted)
@@ -407,7 +405,6 @@ pub fn section_row(th: &Theme) -> Div {
 pub fn section_label(title: impl Into<SharedString>, th: &Theme) -> Div {
     div()
         .text_size(px(th.font_size + 1.0))
-        .font_weight(FontWeight::BOLD)
         .text_color(th.text)
         .child(title.into())
 }

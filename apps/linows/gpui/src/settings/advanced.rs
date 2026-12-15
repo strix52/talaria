@@ -14,7 +14,7 @@ use crate::search::{Changed, input_for, search_field};
 use crate::theme::{self, BgLayout, Theme};
 use crate::update::Update;
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, Stateful, div, px};
+use gpui::{Context, Div, Stateful, div, px};
 use linows_backend::look_engine::config::{ExtraRootProblem, RuntimeConfig};
 use linows_backend::look_storage::{SearchEngine, WebSearchTarget, parse_web_search};
 use linows_backend::weburl;
@@ -764,7 +764,6 @@ impl Settings {
                 .py(px(DIR_PADDING_Y))
                 .rounded(px(th.chip_radius()))
                 .text_size(px(th.font_size - 2.0))
-                .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .map(|el| {
                     if on {

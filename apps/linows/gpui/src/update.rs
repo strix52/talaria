@@ -5,7 +5,7 @@
 //! command to run.
 
 use gpui::prelude::*;
-use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, Stateful, div, px};
+use gpui::{ClipboardItem, Context, Div, SharedString, Stateful, div, px};
 use linows_backend::update::{self, Check, Release};
 use linows_backend::{files, launch};
 
@@ -180,7 +180,6 @@ impl Update {
             .child(
                 div()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(Self::version_label()),
             )
             .children(self.quiet_status().map(|s| muted(s, th)))
@@ -235,7 +234,6 @@ impl Update {
             .child(
                 div()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("Update available: Talaria {}", release.version)),
             )
             .when(self.self_updates(), |el| {

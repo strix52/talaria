@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, px, svg};
+use gpui::{AnyElement, Context, Div, SharedString, div, px, svg};
 use linows_backend::config::ConfigUpdate;
 use linows_backend::hotkey::{self, LauncherHotkeyState};
 use linows_backend::look_engine::hotkey::{HotkeyCheck, LAUNCHER_HOTKEY_CONFIG_KEY};
@@ -422,7 +422,6 @@ impl Settings {
         let notice = (unsaved > 0).then(|| {
             div()
                 .py(px(NOTICE_PADDING_Y))
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(th.accent)
                 .text_size(px(th.font_size - 1.0))
                 .child(format!(

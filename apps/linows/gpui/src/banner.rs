@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use gpui::{Animation, AnimationExt, Context, FontWeight, Rgba, Task, div, prelude::*, px};
+use gpui::{Animation, AnimationExt, Context, Rgba, Task, div, prelude::*, px};
 
 use crate::launcher::Launcher;
 use crate::motion;
@@ -132,7 +132,6 @@ impl Banner {
                     .flex_1()
                     .min_w_0()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(ink)
                     .child(message.text.clone()),
             );
@@ -146,7 +145,6 @@ impl Banner {
                 .rounded_full()
                 .bg(th.control_fill)
                 .text_size(px(th.font_size - 2.0))
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ink)
                 .cursor_pointer()
                 .hover(|s| s.opacity(BUTTON_HOVER_OPACITY))

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Deferred, Div,
-    Entity, FontWeight, KeyDownEvent, ModifiersChangedEvent, PaintQuad, Pixels, Render,
-    ScrollStrategy, SharedString, Task, Transition, TransitionState, UniformListScrollHandle,
-    Window, canvas, deferred, div, point, prelude::*, px, size, svg, uniform_list,
+    Entity, KeyDownEvent, ModifiersChangedEvent, PaintQuad, Pixels, Render, ScrollStrategy,
+    SharedString, Task, Transition, TransitionState, UniformListScrollHandle, Window, canvas,
+    deferred, div, point, prelude::*, px, size, svg, uniform_list,
 };
 use linows_backend::health::HealthIssue;
 use linows_backend::host::LauncherWindow;
@@ -2324,7 +2324,6 @@ impl Launcher {
                 .child(
                     div()
                         .text_size(px(th.font_size + 1.0))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .child(SharedString::from(title.to_string())),
                 )
                 .child(

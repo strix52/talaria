@@ -2,7 +2,7 @@
 //! (Enter and Escape too), or the two buttons. While it is up it owns the
 //! keys. Used by the destructive chords: emptying the trash, hiding an app.
 
-use gpui::{Animation, AnimationExt, Context, FontWeight, div, prelude::*, px, svg};
+use gpui::{Animation, AnimationExt, Context, div, prelude::*, px, svg};
 
 use crate::launcher::Launcher;
 use crate::motion;
@@ -42,7 +42,6 @@ impl Confirm {
                 .py(px(BUTTON_PADDING_Y))
                 .rounded_full()
                 .text_size(px(th.font_size - 1.0))
-                .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .map(|el| {
                     if yes {
@@ -79,11 +78,7 @@ impl Confirm {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.title.clone()),
-                    )
+                    .child(div().child(self.title.clone()))
                     .when(!self.detail.is_empty(), |col| {
                         col.child(
                             div()

@@ -7,9 +7,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, Bounds, ClickEvent, CursorStyle, Div, ElementId, FontWeight,
-    HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    SharedString, Stateful, Window, canvas, deferred, div, point, px, relative, size, svg,
+    AnyElement, AnyView, App, Bounds, ClickEvent, CursorStyle, Div, ElementId, HitboxBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, SharedString,
+    Stateful, Window, canvas, deferred, div, point, px, relative, size, svg,
 };
 
 use crate::glyphs;
@@ -62,7 +62,6 @@ pub fn section(title: &'static str, th: &Theme) -> Div {
         .items_center()
         .gap(px(SECTION_GAP))
         .text_size(px(th.font_size - 1.0))
-        .font_weight(FontWeight::SEMIBOLD)
         .text_color(th.text_secondary)
         .child(
             svg()
@@ -222,7 +221,6 @@ pub fn button(
         .border_color(th.border)
         .bg(th.control_fill)
         .text_size(px(th.font_size - 2.0))
-        .font_weight(FontWeight::SEMIBOLD)
         .text_color(th.text_secondary)
         .cursor_pointer()
         .hover(|s| s.text_color(th.text).bg(th.selection_fill))
@@ -301,7 +299,7 @@ pub fn select(
                         .cursor_pointer()
                         .map(|el| {
                             if on {
-                                el.text_color(th.accent).font_weight(FontWeight::SEMIBOLD)
+                                el.text_color(th.accent)
                             } else {
                                 el.text_color(th.text)
                             }

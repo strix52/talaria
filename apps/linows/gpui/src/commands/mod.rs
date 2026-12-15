@@ -10,9 +10,7 @@ mod shell;
 mod speed;
 mod sys;
 
-use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, SharedString, deferred, div, prelude::*, px, svg,
-};
+use gpui::{AnyElement, Context, Div, Entity, SharedString, deferred, div, prelude::*, px, svg};
 
 use crate::shortcuts::{self, Hint};
 
@@ -337,7 +335,6 @@ impl Commands {
                                 div()
                                     .text_size(px(th.font_size - 1.0))
                                     .line_height(px((th.font_size - 1.0) * LABEL_LINE_HEIGHT))
-                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(crate::modes::command_label(entry.id)),
                             )
                             .child(
@@ -435,7 +432,6 @@ impl Commands {
             .font_family(th.mono_family.clone())
             .text_size(px(size))
             .line_height(px(size * FEEDBACK_LINE_HEIGHT))
-            .font_weight(FontWeight::SEMIBOLD)
     }
 
     /// A command whose panel is still to come, in its own PR.

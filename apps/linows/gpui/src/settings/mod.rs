@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Div, Entity, FocusHandle, FontWeight, Pixels, Point, ScrollHandle,
-    SharedString, deferred, div, px, relative,
+    AnyElement, Context, Div, Entity, FocusHandle, Pixels, Point, ScrollHandle, SharedString,
+    deferred, div, px, relative,
 };
 use linows_backend::config::{self, ConfigUpdate};
 use linows_backend::look_engine::bar_slot::{self, BarSlot};
@@ -1144,7 +1144,6 @@ impl Settings {
                 .bg(if m.ok { th.success } else { th.danger })
                 .text_color(th.on_accent)
                 .text_size(px(th.font_size - 1.0))
-                .font_weight(FontWeight::SEMIBOLD)
                 .child(m.text)
         });
         div()
@@ -1178,7 +1177,6 @@ impl Settings {
                     .flex()
                     .justify_center()
                     .text_size(px(th.font_size - 1.0))
-                    .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     // The control fill: the panel fill reads as the card itself.
                     .map(|el| {

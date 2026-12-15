@@ -8,7 +8,7 @@
 //! targets join this list. Any row at all can carry an action a `do` block
 //! declared with `applies`, whatever produced the row.
 
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{Context, Div, SharedString, div, prelude::*, px};
 use linows_backend::sources::{self, RowArgs};
 use linows_backend::tools;
 
@@ -440,7 +440,6 @@ impl Menu {
                         .flex_1()
                         .min_w_0()
                         .text_size(px(th.font_size - 1.0))
-                        .when(focused, |el| el.font_weight(FontWeight::SEMIBOLD))
                         .truncate()
                         .child(item.title.clone()),
                 )

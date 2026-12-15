@@ -7,15 +7,13 @@ use std::borrow::Cow;
 use gpui::App;
 
 /// OpenMono Kinky, from the official OpenMono release (v1.002), under the
-/// SIL Open Font License in `fonts/OpenMonoKinky/OFL.txt`. Regular,
-/// SemiBold and Bold are the weights the UI asks for. Each is cut down to
-/// Latin, Greek and the common symbols, with its ligatures taken out, by
+/// SIL Open Font License in `fonts/OpenMonoKinky/OFL.txt`. Regular is the
+/// one weight the UI uses, for every line of text. It is cut down to Latin,
+/// Greek and the common symbols, with its ligatures taken out, by
 /// `scripts/subset-mono-font.sh`; anything else falls back to a system font.
-const BUNDLED: [&[u8]; 3] = [
-    include_bytes!("../fonts/OpenMonoKinky/OpenMonoKinky-Regular.ttf"),
-    include_bytes!("../fonts/OpenMonoKinky/OpenMonoKinky-SemiBold.ttf"),
-    include_bytes!("../fonts/OpenMonoKinky/OpenMonoKinky-Bold.ttf"),
-];
+const BUNDLED: [&[u8]; 1] = [include_bytes!(
+    "../fonts/OpenMonoKinky/OpenMonoKinky-Regular.ttf"
+)];
 
 /// Registers the fonts that ship in the exe. A failure leaves the system
 /// fonts in place, so text still draws in a fallback face.
@@ -71,6 +69,6 @@ mod tests {
     #[test]
     fn the_bundled_fonts_stay_small() {
         let total: usize = BUNDLED.iter().map(|font| font.len()).sum();
-        assert!(total < 1_200_000, "{total} bytes of fonts in the exe");
+        assert!(total < 400_000, "{total} bytes of fonts in the exe");
     }
 }

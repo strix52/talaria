@@ -1,7 +1,7 @@
 //! `/sys`: a read-only table of what the backend collects about the
 //! machine, in sections, loaded when the panel opens.
 
-use gpui::{Context, Div, FontWeight, div, prelude::*, px};
+use gpui::{Context, Div, div, prelude::*, px};
 use linows_backend::sysinfo::{self, SysInfoEntry};
 
 use super::Commands;
@@ -60,7 +60,6 @@ pub fn panel(frame: &Commands, th: &Theme) -> Div {
                         .flex_1()
                         .min_w_0()
                         .font_family(th.mono_family.clone())
-                        .font_weight(FontWeight::SEMIBOLD)
                         .child(entry.value.clone()),
                 )
         }))
