@@ -33,6 +33,7 @@ use normalize::normalize_for_search;
 /// drive-letter and UNC spellings alike, whatever OS it runs on.
 pub use platform::paths::{join_path, looks_like_absolute_path, strip_home_prefix};
 pub use result::{LaunchResult, LaunchResultAction};
+pub use search::{QUICK_FILE_LIMIT, QuickFiles};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;

@@ -46,7 +46,10 @@ pub fn search(state: &AppState, query: &str, limit: u32) -> SearchPayload {
         limit.min(MAX_SEARCH_LIMIT)
     } as usize;
 
-    let scored = state.with_engine(|engine| engine.search_scored(query, max));
+    // Read per search, cached until a save or reload drops it, so the
+    // Settings switch applies without a restart.
+    let files = look_engine::QuickFiles::from_config(&RuntimeConfig::load_cached());
+    let scored = state.with_engine(|engine| engine.search_quick(query, max, &files));
 
     let results: Vec<SearchResult> = scored
         .into_iter()

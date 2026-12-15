@@ -24,6 +24,8 @@ pub const FILE_SCAN_LIMIT_MIN: usize = 500;
 pub const FILE_SCAN_LIMIT_MAX: usize = 50_000;
 pub const FILE_EXCLUDE_PATHS: [&str; 0] = [];
 pub const LAZY_INDEXING_ENABLED: bool = true;
+/// Whether plain search may show a few files from Desktop and Downloads.
+pub const QUICK_SEARCH_FILES_KEY: &str = "quick_search_files";
 
 pub const SCORE_TITLE_CONTAINS: i64 = 1200;
 pub const SCORE_SUBTITLE_CONTAINS: i64 = 900;
@@ -96,6 +98,9 @@ pub struct RuntimeConfig {
     pub skip_dir_names: Vec<String>,
     pub ignored_file_patterns: Vec<String>,
     pub lazy_indexing_enabled: bool,
+    /// [`QUICK_SEARCH_FILES_KEY`]: off, plain search shows no files at all;
+    /// `:files` still searches every one.
+    pub quick_search_files: bool,
     pub localized_app_names: bool,
     pub launcher_hotkey: LauncherHotkey,
     pub search_aliases: HashMap<String, Vec<String>>,
@@ -129,6 +134,7 @@ impl Default for RuntimeConfig {
                 .collect(),
             ignored_file_patterns: Vec::new(),
             lazy_indexing_enabled: LAZY_INDEXING_ENABLED,
+            quick_search_files: true,
             localized_app_names: false,
             launcher_hotkey: LauncherHotkey::default(),
             search_aliases: default_search_aliases(),
@@ -402,6 +408,11 @@ impl RuntimeConfig {
                         }
                     }
                 }
+                QUICK_SEARCH_FILES_KEY => {
+                    if let Some(parsed) = parse_bool(value) {
+                        self.quick_search_files = parsed;
+                    }
+                }
                 "localized_app_names" => {
                     if let Some(parsed) = parse_bool(value) {
                         self.localized_app_names = parsed;
@@ -582,6 +593,10 @@ ignored_patterns_sample=\n\
 # ignored_patterns_temp=~/Downloads/*.tmp|~/Downloads/**/*.part\n\
 \n\
 lazy_indexing_enabled=true\n\
+# Plain search lists apps and shortcuts first, then at most 3 files from\n\
+# Desktop and Downloads. false shows no files there; :files <name> searches\n\
+# every indexed file either way.\n\
+quick_search_files=true\n\
 # Reserved for older configuration files. Windows names are indexed as provided.\n\
 localized_app_names=false\n\
 skip_dir_names=node_modules,target,build,dist,old firefox data,vendor,out,coverage,tmp,cache,venv\n\

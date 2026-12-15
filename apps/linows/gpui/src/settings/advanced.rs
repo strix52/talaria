@@ -35,6 +35,16 @@ const DIR_PROMPT: &str = "Add";
 const FRESH_CONFIG: &str = "Create Fresh Config";
 const FRESH_CONFIG_HINT: &str = "Regenerate a fresh default config file";
 const LAZY_HINT: &str = "Refresh index automatically when file/app changes";
+const QUICK_FILES: Switch = Switch {
+    id: "settings-quick-files",
+    key: linows_backend::look_engine::config::QUICK_SEARCH_FILES_KEY,
+    label: "Files in quick search",
+    on: "true",
+    off: "false",
+    default_on: true,
+};
+const QUICK_FILES_HINT: &str =
+    "Up to 3 from Desktop and Downloads, below apps. :files searches every file";
 const DRIVES_HINT: &str = "Toggle non-system drives to scan them";
 const LOG_HINT: &str = "Error only by default; use Info/Debug for troubleshooting";
 const LAUNCH_HINT: &str = "Start Talaria automatically when you sign in";
@@ -189,6 +199,7 @@ pub(super) fn keys() -> Vec<&'static str> {
         SCAN_DEPTH.key,
         FILE_LIMIT.key,
         LAZY_INDEXING.key,
+        QUICK_FILES.key,
         EXTRA_DIRS.key,
         SKIP_DIRS.key,
         weburl::WEB_SEARCH_ENGINE_KEY,
@@ -448,6 +459,10 @@ impl Settings {
             .child(self.bg_rows(th, cx))
             .child(controls::divider(th))
             .child(controls::section("Indexing", th))
+            .child(
+                self.switch_row(&QUICK_FILES, th, cx)
+                    .child(controls::hint(QUICK_FILES_HINT, th)),
+            )
             .child(self.number_row(&SCAN_DEPTH, th, cx))
             .child(self.number_row(&FILE_LIMIT, th, cx))
             .child(

@@ -13,6 +13,12 @@ use crate::shortcuts::{self, Hint, Piece};
 const DISCOVERY: char = '"';
 const COMMAND: char = ':';
 pub const PREFIX_RECENT: &str = "rc\"";
+/// `:files <name>`: every indexed file, where plain search shows a few from
+/// Desktop and Downloads. The engine parses it; it is no panel, so it is
+/// plain search here rather than the command menu.
+pub const FILES_COMMAND: &str = ":files ";
+const FILES_COMMAND_ID: &str = "files";
+const FILES_COMMAND_DETAIL: &str = "Search every indexed file";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -31,6 +37,9 @@ impl Mode {
     /// read first since their characters overlap the prefixes.
     pub fn of(query: &str) -> (Self, &str) {
         let trimmed = query.trim_start();
+        if is_files_command(trimmed) {
+            return (Self::Search, query);
+        }
         if let Some(rest) = trimmed.strip_prefix(DISCOVERY) {
             return (Self::PrefixMenu, rest);
         }
@@ -210,20 +219,45 @@ pub fn prefix_rows(filter: &str) -> Vec<Row> {
         .collect()
 }
 
-/// The `:` menu: match command names and descriptions.
+/// Whether `query` (trimmed at the start) is the `:files` search, with the
+/// space that sets it apart from a command still being typed.
+pub fn is_files_command(query: &str) -> bool {
+    [FILES_COMMAND, ":file "].iter().any(|command| {
+        query
+            .get(..command.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(command))
+    })
+}
+
+/// The `:` menu: match command names and descriptions. `files` is listed with
+/// them and fills in its prefix, since it opens no panel.
 pub fn command_rows(filter: &str) -> Vec<Row> {
     let filter = filter.trim().to_lowercase();
-    let entries: Vec<&CommandEntry> = COMMAND_ENTRIES
+    let matches = |id: &str, detail: &str| {
+        filter.is_empty() || id.contains(&filter) || detail.to_lowercase().contains(&filter)
+    };
+    let mut entries: Vec<(&str, &str, &'static str)> = COMMAND_ENTRIES
         .iter()
-        .filter(|e| {
-            filter.is_empty() || e.id.contains(&filter) || e.detail.to_lowercase().contains(&filter)
-        })
+        .filter(|e| matches(e.id, e.detail))
+        .map(|e| (e.id, e.detail, e.glyph))
         .collect();
+    if matches(FILES_COMMAND_ID, FILES_COMMAND_DETAIL) {
+        entries.insert(
+            entries.len().min(REGULAR_COMMANDS.len()),
+            (FILES_COMMAND_ID, FILES_COMMAND_DETAIL, glyphs::FILE),
+        );
+    }
     let count = entries.len() as i64;
     entries
         .into_iter()
         .enumerate()
-        .map(|(i, e)| Row::command_hint(e.id, e.detail, e.glyph, count - i as i64))
+        .map(|(i, (id, detail, glyph))| {
+            let mut row = Row::command_hint(id, detail, glyph, count - i as i64);
+            if id == FILES_COMMAND_ID {
+                row.open = crate::rows::Open::Prefix(FILES_COMMAND.to_string());
+            }
+            row
+        })
         .collect()
 }
 
@@ -276,6 +310,20 @@ mod tests {
         assert_eq!(Mode::of("\"fold"), (Mode::PrefixMenu, "fold"));
         assert_eq!(Mode::of(":ki"), (Mode::CommandMenu, "ki"));
         assert_eq!(Mode::of("rc\""), (Mode::Recent, ""));
+        assert_eq!(Mode::of(":files cv"), (Mode::Search, ":files cv"));
+        assert_eq!(Mode::of(":files"), (Mode::CommandMenu, "files"));
+    }
+
+    #[test]
+    fn the_files_row_fills_in_its_prefix() {
+        let rows = command_rows("file");
+        let files = rows
+            .iter()
+            .find(|row| row.title == FILES_COMMAND_ID)
+            .expect("files row");
+        assert!(
+            matches!(&files.open, crate::rows::Open::Prefix(prefix) if prefix == FILES_COMMAND)
+        );
     }
 
     #[test]

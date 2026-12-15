@@ -93,9 +93,9 @@ fn plain(query: &str) -> Vec<Row> {
         .map(dress)
         .collect();
     let mut rows = rows::prepend_quick_folders(local, query, quick_folders());
-    // The engine's own scopes (`a"`, `f"`, `d"`, `r"`) asked for one kind of
-    // thing: no URL or calc rows.
-    if query.trim_start().contains('"') {
+    // The engine's own scopes (`a"`, `f"`, `d"`, `r"`, `:files`) asked for one
+    // kind of thing: no URL or calc rows.
+    if query.trim_start().contains('"') || modes::is_files_command(query.trim_start()) {
         return rows;
     }
 
