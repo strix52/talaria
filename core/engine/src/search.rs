@@ -113,6 +113,16 @@ fn comparable_path(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
+/// The walker rows quick search keeps before the shadow drop: the cap, with
+/// room for a file a source row stands in for.
+const QUICK_FILE_POOL: usize = QUICK_FILE_LIMIT * SHADOW_OVERFETCH;
+
+/// The ranked rows, then quick search's own pool of files.
+fn with_files(mut ranked: Vec<(u32, i64)>, files: Vec<(u32, i64)>) -> Vec<(u32, i64)> {
+    ranked.extend(files);
+    ranked
+}
+
 fn top_limit(mut ranked: Vec<(u32, i64)>, limit: usize) -> Vec<(u32, i64)> {
     ranked.truncate(limit);
     ranked
@@ -435,6 +445,9 @@ impl QueryEngine {
         // Stage 1: fast retrieval over all candidates into a bounded top-K pool.
         let prepared_query = prepare_query(normalized_query);
         let mut top = BinaryHeap::new();
+        // Quick search keeps the walker's rows in a pool of their own, so a
+        // folder of matching files cannot crowd every app out of `top`.
+        let mut files_top = BinaryHeap::new();
         let has_path_hint = normalized_query.contains('/');
         // Query-level flag reused across all candidates in this search pass.
         let settings_query = looks_like_settings_query(normalized_query);
@@ -530,17 +543,19 @@ impl QueryEngine {
                 + path_depth_penalty(&candidate.candidate)
                 // Learned: picked before after typing this (or a related) query.
                 + pick_boosts.get(&(idx as u32)).copied().unwrap_or(0);
-            push_top_k(
-                &mut top,
-                ScoredMatch::new(idx as u32, final_score, &candidate.candidate.title),
-                pool_limit,
-            );
+            let scored = ScoredMatch::new(idx as u32, final_score, &candidate.candidate.title);
+            if quick.is_some() && is_walker_row(&candidate.candidate) {
+                push_top_k(&mut files_top, scored, QUICK_FILE_POOL);
+            } else {
+                push_top_k(&mut top, scored, pool_limit);
+            }
         }
 
         let mut ranked = finalize_top_k(top);
+        let files = finalize_top_k(files_top);
 
         if normalized_query.chars().count() < RERANK_MIN_QUERY_CHARS {
-            return top_limit(ranked, limit);
+            return with_files(top_limit(ranked, limit), files);
         }
 
         // Stage 2: quality rerank only the leading window to keep latency bounded.
@@ -562,7 +577,7 @@ impl QueryEngine {
                 title_a.cmp(title_b)
             })
         });
-        top_limit(ranked, limit)
+        with_files(top_limit(ranked, limit), files)
     }
 
     /// Every match, ranked: what `f"`, `d"`, `r"` and the tests see.
@@ -609,6 +624,15 @@ impl QueryEngine {
         // absorb the drops, filter, then truncate.
         let fetch = limit.saturating_mul(SHADOW_OVERFETCH).max(limit);
         let block = scoped.map(|(block, _)| block);
+        // Only a plain line is quick search. A scope names a block, whose
+        // own rows a cap on files would cut.
+        let quick = quick.filter(|_| {
+            kind_filter.is_none()
+                && block.is_none()
+                && !parsed_query.is_recent
+                && !parsed_query.is_regex
+                && !parsed_query.normalized_query.is_empty()
+        });
         let indices = if parsed_query.is_recent {
             self.search_recent_query(&parsed_query.normalized_query, block, fetch)
         } else if parsed_query.normalized_query.is_empty() && !parsed_query.is_regex {
@@ -616,20 +640,13 @@ impl QueryEngine {
         } else if parsed_query.is_regex {
             self.search_regex_query(parsed_query.raw_query.as_ref(), kind_filter, block, fetch)
         } else {
-            // Only a plain line is quick search. A scope names a block, whose
-            // own rows a cap on files would cut.
-            let quick = quick.filter(|_| kind_filter.is_none() && block.is_none());
-            let ranked = self.search_text_query(
+            self.search_text_query(
                 &parsed_query.normalized_query,
                 kind_filter,
                 block,
                 quick,
                 fetch,
-            );
-            match quick {
-                Some(_) => self.files_last(ranked, limit),
-                None => ranked,
-            }
+            )
         };
 
         // A line opening with an argument-taking block's word names that row
@@ -647,9 +664,17 @@ impl QueryEngine {
             None => indices,
         };
 
+        // Shadowed rows go first, so a dropped file leaves its place to the
+        // next file; then the files go last, after any pinned row too.
+        let indices = self.drop_source_shadowed(indices);
+        let indices = match quick {
+            Some(_) => self.files_last(indices, limit),
+            None => indices,
+        };
+
         // Materialize Candidates only for the final top-K - the hot scoring loop
         // kept everything as (index, score) pairs to avoid per-push clones.
-        top_limit(self.drop_source_shadowed(indices), limit)
+        top_limit(indices, limit)
             .into_iter()
             .map(|(idx, score)| {
                 let mut candidate = self.candidates[idx as usize].candidate.clone();
@@ -692,8 +717,9 @@ impl QueryEngine {
     }
 
     /// The file walker's rows after every other row, [`QUICK_FILE_LIMIT`] at
-    /// most (and never more than half of `limit`), each scored below the row above it so a later merge by score
-    /// (the shell's URL and command rows) cannot lift one back up.
+    /// most and never more than half of `limit`, each scored below the row
+    /// above it so a later merge by score (the shell's URL and command rows)
+    /// cannot lift one back up.
     fn files_last(&self, ranked: Vec<(u32, i64)>, limit: usize) -> Vec<(u32, i64)> {
         let (files, mut rows): (Vec<_>, Vec<_>) = ranked
             .into_iter()
@@ -957,6 +983,42 @@ mod tests {
             assert_eq!(deep.len(), 8, "{query}");
             assert!(deep.iter().all(|(c, _)| c.kind == CandidateKind::File));
         }
+    }
+
+    #[test]
+    fn a_folder_full_of_matching_files_cannot_push_out_a_weaker_app() {
+        let mut candidates = vec![Candidate::new(
+            "app:quarterly",
+            CandidateKind::App,
+            "Quarterly Report Viewer",
+            "C:/ProgramData/Microsoft/Windows/Start Menu/Programs/Quarterly Report Viewer.lnk",
+        )];
+        for i in 0..200 {
+            let name = format!("report {i}.txt");
+            candidates.push(Candidate::new(
+                &format!("file:{name}"),
+                CandidateKind::File,
+                &name,
+                &format!("C:\\Users\\u\\Downloads\\{name}"),
+            ));
+        }
+        let engine = QueryEngine::new(candidates);
+        // Ranked as one pool, the files fill every place and the app is lost.
+        let everything = engine.search_scored("report", 20);
+        assert!(
+            everything
+                .iter()
+                .all(|(c, _)| c.kind == CandidateKind::File)
+        );
+
+        let quick = engine.search_quick("report", 20, &quick_files());
+        assert_eq!(quick.len(), 1 + QUICK_FILE_LIMIT);
+        assert_eq!(quick[0].0.title.as_ref(), "Quarterly Report Viewer");
+        assert!(
+            quick[1..]
+                .iter()
+                .all(|(c, _)| c.kind == CandidateKind::File)
+        );
     }
 
     #[test]
