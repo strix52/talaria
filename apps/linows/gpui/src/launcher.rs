@@ -184,6 +184,10 @@ pub struct Launcher {
     version: u64,
     /// A search for the current text is out; "No results" waits for it.
     searching: bool,
+    /// The last search came back empty and "No results" is on screen. While
+    /// the next one is out the panel and its hint stay, rather than blanking
+    /// and coming back on every key typed into a query that matches nothing.
+    no_results_shown: bool,
     /// The background picture being decoded, so a frame does not ask twice.
     backdrop_loading: Option<bgimage::Key>,
     /// A picture that would not decode is not tried again every frame.
@@ -316,6 +320,7 @@ impl Launcher {
             pressed: None,
             version: 0,
             searching: false,
+            no_results_shown: false,
             _search: None,
         };
         // Issues reported before this window existed.
@@ -418,6 +423,7 @@ impl Launcher {
         // the index, so typing filters them rather than searching.
         if self.levels.is_active() {
             self.mode = Mode::Search;
+            self.no_results_shown = false;
             self.close_menu();
             self.set_rows(self.levels.rows(&query));
             self.selected = 0;
@@ -432,6 +438,9 @@ impl Launcher {
         }
         let home = query.trim().is_empty();
         let (mode, _) = Mode::of(&query);
+        if home || mode != self.mode {
+            self.no_results_shown = false;
+        }
         self.mode = mode;
         self.close_menu();
         if home {
@@ -485,6 +494,11 @@ impl Launcher {
 
     fn finish_search(&mut self, rows: Vec<Row>, query: &str, cx: &mut Context<Self>) {
         self.searching = false;
+        // Empty again: nothing on screen changes, so nothing is redrawn.
+        if rows.is_empty() && self.rows.is_empty() && self.no_results_shown {
+            return;
+        }
+        self.no_results_shown = rows.is_empty();
         self.publish(rows, query);
         if let Some((for_query, id)) = self.pending_restore.take()
             && for_query == query
@@ -2375,7 +2389,10 @@ impl Launcher {
 
         let hint = if self.levels.is_active() {
             HINT_LEVEL.text()
-        } else if self.rows.is_empty() && !self.searching && self.mode == Mode::Search {
+        } else if self.rows.is_empty()
+            && (!self.searching || self.no_results_shown)
+            && self.mode == Mode::Search
+        {
             HINT_EMPTY.text()
         } else {
             self.mode.hint()
@@ -2401,7 +2418,7 @@ impl Launcher {
             .gap(px(theme::ROW_SPACING))
             .children(picks)
             .map(|card| {
-                if self.rows.is_empty() && self.searching {
+                if self.rows.is_empty() && self.searching && !self.no_results_shown {
                     card.child(div().flex_1())
                 } else if self.rows.is_empty() {
                     card.child(self.empty_state(th)).child(div().flex_1())
