@@ -100,19 +100,33 @@ const BAR_SCRIPT_COMMAND_MAX_W: f32 = 320.0;
 const BAR_SCRIPT_PENDING: &str = "Runs when the launcher opens";
 const BAR_SCRIPT_SILENT: &str = "Printed nothing";
 const BAR_SCRIPT_COPIED: &str = "Script output copied";
+/// Every style keeps the text readable: none goes below the theme's own
+/// floor. "Acrylic" was a thinner tint, not Windows' Acrylic layer, and over
+/// a white desktop it dropped text to 3:1 and less; its saved spellings now
+/// read as Mica, raised to the floor (see `theme::RETIRED_BLUR_STYLES`).
 const BLUR_STYLES: &[Option_] = &[
     ("high_contrast", "Mica"),
-    ("balanced", "Acrylic"),
-    ("soft", "Acrylic (Soft)"),
+    ("dense", "Mica (Denser)"),
+    ("solid", "Mica (Solid)"),
 ];
 const BLUR_STYLE_HINTS: [&str; 3] = [
-    "Windows 11 native blur",
-    "Translucent with blur",
-    "Lightest acrylic",
+    "The thinnest glass your theme's text reads on",
+    "Less of the desktop shows through",
+    "No desktop shows through",
 ];
-/// The blur opacity each style brings along, lightest last. Mica brings none:
-/// the theme's own default, which keeps its text readable.
-const BLUR_STYLE_OPACITY: [Option<f32>; 3] = [None, Some(0.5), Some(0.35)];
+/// What each style does to Blur Opacity: the theme's floor, a step above it,
+/// or none of the desktop.
+#[derive(Clone, Copy)]
+enum StyleOpacity {
+    Floor,
+    AboveFloor(f32),
+    Fixed(f32),
+}
+const BLUR_STYLE_OPACITY: [StyleOpacity; 3] = [
+    StyleOpacity::Floor,
+    StyleOpacity::AboveFloor(0.15),
+    StyleOpacity::Fixed(1.0),
+];
 const BLUR_STYLE_DEFAULT: usize = 0;
 
 /// A switch's config spelling.
@@ -842,9 +856,18 @@ impl Settings {
             .position(|(value, _)| *value == style)
             .unwrap_or(BLUR_STYLE_DEFAULT);
         self.set(BLUR_STYLE_KEY, style);
+        // The floor is the theme's default Blur Opacity: what it reads with
+        // nothing saved.
+        self.set(BLUR_OPACITY_KEY, "");
+        let floor = Theme::from_entries(&self.entries).blur_opacity;
+        let value = match BLUR_STYLE_OPACITY[at] {
+            StyleOpacity::Floor => None,
+            StyleOpacity::AboveFloor(step) => Some((floor + step).min(1.0)),
+            StyleOpacity::Fixed(value) => Some(value.max(floor)),
+        };
         self.set(
             BLUR_OPACITY_KEY,
-            BLUR_STYLE_OPACITY[at]
+            value
                 .map(|value| format_value(value, BLUR_OPACITY.decimals))
                 .unwrap_or_default(),
         );

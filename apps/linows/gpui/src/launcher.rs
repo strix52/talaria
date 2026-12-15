@@ -2723,6 +2723,7 @@ impl Launcher {
         }
         let follow = self.follow_pill.clone();
         let colour = theme::hsla_of(th.selection_fill);
+        let bar = theme::hsla_of(th.accent);
         let radius = th.control_radius();
         let shown = self.picked().is_some();
         canvas(
@@ -2762,6 +2763,16 @@ impl Launcher {
                 ))
                 .background(colour);
                 quad.corner_radii = gpui::Corners::all(px(radius));
+                window.paint_quad(quad);
+                // The accent bar at the leading edge, as Windows 11 marks a
+                // selected list item: the pill alone is a faint wash.
+                let bar_y = y + (theme::ROW_HEIGHT - theme::SELECTION_BAR_H) / 2.0;
+                let mut quad = PaintQuad::new(Bounds::new(
+                    point(bounds.origin.x, px(bar_y)),
+                    size(px(theme::SELECTION_BAR_W), px(theme::SELECTION_BAR_H)),
+                ))
+                .background(bar);
+                quad.corner_radii = gpui::Corners::all(px(theme::SELECTION_BAR_W / 2.0));
                 window.paint_quad(quad);
             },
         )

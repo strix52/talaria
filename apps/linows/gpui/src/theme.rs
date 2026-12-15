@@ -85,9 +85,10 @@ const SHADOW_ALPHA: f32 = 0.25;
 /// The glass edge, inside the hairline border: a faint line along the top and
 /// a soft glow under it, as light catches a pane. No second rim all round:
 /// with the border it read as a heavy double frame.
-/// White on a dark face; a light face needs it stronger, or it vanishes.
+/// White on a dark face. A light face takes a faint dark line instead: a
+/// white one vanishes into paper.
 const TOP_LINE_ALPHA: f32 = 0.1;
-const TOP_LINE_ALPHA_ON_LIGHT: f32 = 0.7;
+const TOP_LINE_ALPHA_ON_LIGHT: f32 = 0.1;
 const TOP_GLOW_OFFSET_Y: f32 = 10.0;
 const TOP_GLOW_BLUR: f32 = 22.0;
 const TOP_GLOW_ALPHA: f32 = 0.05;
@@ -113,6 +114,10 @@ const HINTS_KEY: &str = "hints_enabled";
 /// `search_placeholder=` or no line at all shows none.
 const PLACEHOLDER_KEY: &str = "search_placeholder";
 const BLUR_OPACITY_KEY: &str = "ui_blur_opacity";
+const BLUR_STYLE_KEY: &str = "ui_blur_style";
+/// The old "Acrylic" styles. They saved a Blur Opacity under the theme's
+/// floor, so a config that still names one is raised to the floor.
+pub const RETIRED_BLUR_STYLES: [&str; 2] = ["balanced", "soft"];
 /// The Blur Opacity the Mica style wrote before the glass pass. It meant
 /// "the default", so a saved 0.95 reads as unset and gets today's default.
 const OLD_DEFAULT_BLUR_OPACITY: f32 = 0.95;
@@ -127,6 +132,13 @@ pub const DEFAULT_BLUR_OPACITY: f32 = 0.62;
 /// planned next should let the face thin out again.
 const GLASS_TEXT_CONTRAST: f32 = 4.5;
 const GLASS_FAINT_CONTRAST: f32 = 3.0;
+/// The accent draws glyphs and the selection bar: graphics, so 3:1.
+const GLASS_ACCENT_CONTRAST: f32 = 3.0;
+/// The bar at the selected row's leading edge, Windows 11's list indicator.
+pub const SELECTION_BAR_W: f32 = 3.0;
+pub const SELECTION_BAR_H: f32 = 18.0;
+/// The search field's selected text: the accent, washed.
+const TEXT_SELECTION_ALPHA: f32 = 0.35;
 pub const DEFAULT_TINT_OPACITY: f32 = 0.96;
 pub const DEFAULT_FONT_OPACITY: f32 = 0.96;
 /// A 1 px low-alpha hairline, as Windows 11 draws round a flyout.
@@ -283,13 +295,15 @@ fn presets() -> Vec<Preset> {
             tint: [0.06, 0.06, 0.07],
             font: [1.0, 1.0, 1.0],
             border: [1.0, 1.0, 1.0],
-            opacities: Some([DEFAULT_TINT_OPACITY, 1.0, 0.1]),
+            opacities: Some([DEFAULT_TINT_OPACITY, 1.0, DEFAULT_BORDER_OPACITY]),
             secondary: c(238, 238, 241, 1.0),
             muted: c(196, 196, 202, 1.0),
             panel: c(255, 255, 255, 0.03),
             control: c(255, 255, 255, 0.03),
-            selection: c(255, 255, 255, 0.07),
-            accent: c(96, 205, 255, 1.0),
+            selection: c(255, 255, 255, 0.12),
+            // Windows' light accent on dark, a step paler: #60CDFF fell to
+            // 2.98:1 on the thin face over a white desktop.
+            accent: c(153, 235, 255, 1.0),
             semantic: semantic_dark(),
             on_accent: c(0, 31, 43, 1.0),
             serif: false,
@@ -633,16 +647,29 @@ impl Theme {
         };
         let tint_rgb = rgba(triplet("ui_tint", tint_fallback), 1.0);
         let tint_opacity = num("ui_tint_opacity", tint_op);
-        let default_blur_opacity = glass_floor(tint_rgb, preset.control, [text, secondary, muted])
-            .map_or(1.0, |floor| {
-                if tint_opacity <= 0.0 {
-                    return DEFAULT_BLUR_OPACITY;
-                }
-                (floor / tint_opacity).clamp(DEFAULT_BLUR_OPACITY, 1.0)
-            });
+        let default_blur_opacity = glass_floor(
+            tint_rgb,
+            preset.control,
+            [text, secondary, muted],
+            preset.selection,
+            preset.accent,
+        )
+        .map_or(1.0, |floor| {
+            if tint_opacity <= 0.0 {
+                return DEFAULT_BLUR_OPACITY;
+            }
+            (floor / tint_opacity).clamp(DEFAULT_BLUR_OPACITY, 1.0)
+        });
         let blur_opacity = get(BLUR_OPACITY_KEY)
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| (v - OLD_DEFAULT_BLUR_OPACITY).abs() > 0.001)
+            .map(|v| {
+                if get(BLUR_STYLE_KEY).is_some_and(|style| RETIRED_BLUR_STYLES.contains(&style)) {
+                    v.max(default_blur_opacity)
+                } else {
+                    v
+                }
+            })
             .unwrap_or(default_blur_opacity);
 
         Self {
@@ -707,6 +734,11 @@ impl Theme {
     pub fn row_divider(&self) -> Rgba {
         let divider = self.divider();
         veil(divider, divider.alpha * ROW_DIVIDER_OPACITY)
+    }
+
+    /// Selected text in the search field.
+    pub fn text_selection(&self) -> Rgba {
+        veil(self.accent, TEXT_SELECTION_ALPHA)
     }
 
     pub fn divider(&self) -> Rgba {
@@ -788,13 +820,13 @@ impl Theme {
     }
 
     /// The top highlight, as inset shadows. The line reaches one pixel past
-    /// the border, since the border is painted over it. On a light face it
-    /// is stronger, since a faint white line disappears into a pale card.
+    /// the border, since the border is painted over it. On a light face the
+    /// line is dark, since a white one disappears into a pale card.
     pub fn glass_edge(&self) -> Vec<BoxShadow> {
         let white = |alpha: f32| hsla(0.0, 0.0, 1.0, alpha);
         let (top_line, top_glow) = if self.light_face() {
             (
-                white(TOP_LINE_ALPHA_ON_LIGHT),
+                hsla(0.0, 0.0, 0.0, TOP_LINE_ALPHA_ON_LIGHT),
                 white(TOP_GLOW_ALPHA_ON_LIGHT),
             )
         } else {
@@ -906,9 +938,16 @@ fn contrast(a: Rgba, b: Rgba) -> f32 {
 
 /// The least whole-face alpha, in hundredths, at which a card of this tint
 /// and control fill keeps `[text, secondary, faint]` readable over the
-/// worst desktop: white behind a dark tint, black behind a light one. None
+/// worst desktop: white behind a dark tint, black behind a light one. The
+/// selected row's title counts as text and the accent as a graphic. None
 /// when even a solid card falls short; the colours are then the user's.
-fn glass_floor(tint: Rgba, control: Rgba, [text, secondary, faint]: [Rgba; 3]) -> Option<f32> {
+fn glass_floor(
+    tint: Rgba,
+    control: Rgba,
+    [text, secondary, faint]: [Rgba; 3],
+    selection: Rgba,
+    accent: Rgba,
+) -> Option<f32> {
     let desktop = if luminance(tint) > 0.5 {
         Rgba::new(0.0, 0.0, 0.0, 1.0)
     } else {
@@ -918,9 +957,12 @@ fn glass_floor(tint: Rgba, control: Rgba, [text, secondary, faint]: [Rgba; 3]) -
         let card = over(control, veil(tint, face_share(face, control.alpha)));
         let seen = over(card, desktop);
         let reads = |ink: Rgba, need: f32| contrast(over(ink, seen), seen) >= need;
+        let selected = over(selection, seen);
         reads(text, GLASS_TEXT_CONTRAST)
             && reads(secondary, GLASS_TEXT_CONTRAST)
             && reads(faint, GLASS_FAINT_CONTRAST)
+            && reads(accent, GLASS_ACCENT_CONTRAST)
+            && contrast(over(text, selected), selected) >= GLASS_TEXT_CONTRAST
     })
 }
 
@@ -1079,7 +1121,36 @@ mod tests {
     fn the_default_frame_is_a_one_pixel_hairline() {
         let th = theme(&[]);
         assert_eq!(th.border_thickness, 1.0);
-        assert!(th.border.alpha <= 0.15);
+        assert_eq!(th.border.alpha, DEFAULT_BORDER_OPACITY);
+    }
+
+    /// Over a white desktop, the worst for a dark theme: the selected row's
+    /// title, the accent and the selection itself stay readable.
+    #[test]
+    fn the_default_selection_and_accent_read_over_white() {
+        let th = glass(&[]);
+        let seen = over(th.card_face(), Rgba::new(1.0, 1.0, 1.0, 1.0));
+        let selected = over(th.selection_fill, seen);
+        assert!((0.12..=0.14).contains(&th.selection_fill.alpha));
+        assert!(contrast(over(th.text, selected), selected) >= GLASS_TEXT_CONTRAST);
+        assert!(contrast(over(th.accent, seen), seen) >= GLASS_ACCENT_CONTRAST);
+        assert!(contrast(over(th.accent, selected), selected) >= GLASS_ACCENT_CONTRAST);
+    }
+
+    #[test]
+    fn every_preset_still_has_a_readable_floor() {
+        for id in PRESET_IDS {
+            let preset = preset(id);
+            let text = Rgba::new(preset.font[0], preset.font[1], preset.font[2], 1.0);
+            let floor = glass_floor(
+                Rgba::new(preset.tint[0], preset.tint[1], preset.tint[2], 1.0),
+                preset.control,
+                [text, opaque(preset.secondary), opaque(preset.muted)],
+                preset.selection,
+                preset.accent,
+            );
+            assert!(floor.is_some(), "{id}");
+        }
     }
 
     #[test]
@@ -1089,6 +1160,18 @@ mod tests {
         assert!((0.55..=0.7).contains(&th.card_face().alpha));
         let liquid = glass(&[("ui_theme", "liquid"), (BLUR_OPACITY_KEY, "0.8")]);
         assert!((0.55..=0.7).contains(&liquid.card_face().alpha));
+    }
+
+    #[test]
+    fn an_old_acrylic_style_is_raised_to_the_readable_floor() {
+        let floor = glass(&[]).blur_opacity;
+        for style in RETIRED_BLUR_STYLES {
+            let th = glass(&[(BLUR_STYLE_KEY, style), (BLUR_OPACITY_KEY, "0.35")]);
+            assert_eq!(th.blur_opacity, floor, "{style}");
+        }
+        // A value moved on the slider is still the user's.
+        let chosen = glass(&[(BLUR_OPACITY_KEY, "0.35")]);
+        assert_eq!(chosen.blur_opacity, 0.35);
     }
 
     #[test]
@@ -1102,10 +1185,8 @@ mod tests {
 
     #[test]
     fn without_glass_the_tint_and_faint_text_keep_their_preset_alpha() {
-        let th = theme(&[("ui_theme", "kanagawa")]);
-        if th.glass {
-            return;
-        }
+        let th = theme(&[("ui_theme", "kanagawa"), (COMPOSITOR_BLUR_KEY, "false")]);
+        assert!(!th.glass);
         assert_eq!(th.tint.alpha, DEFAULT_TINT_OPACITY);
         assert!(th.text_muted.alpha < 1.0);
         assert_eq!(glass(&[("ui_theme", "kanagawa")]).text_muted.alpha, 1.0);
@@ -1122,9 +1203,9 @@ mod tests {
     }
 
     #[test]
-    fn the_highlight_is_stronger_on_a_light_face() {
+    fn a_light_face_takes_a_dark_top_line() {
         let line = |id: &str| glass(&[("ui_theme", id)]).glass_edge()[0].color;
-        assert!(line("kindle") == hsla(0.0, 0.0, 1.0, TOP_LINE_ALPHA_ON_LIGHT).into());
+        assert!(line("kindle") == hsla(0.0, 0.0, 0.0, TOP_LINE_ALPHA_ON_LIGHT).into());
         assert!(line("glass") == hsla(0.0, 0.0, 1.0, TOP_LINE_ALPHA).into());
     }
 
