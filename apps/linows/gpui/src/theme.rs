@@ -100,9 +100,7 @@ pub const BG_OPACITY_KEY: &str = "ui_bg_opacity";
 pub const BG_BLUR_KEY: &str = "ui_bg_blur";
 pub const DEFAULT_BG_OPACITY: f32 = 0.62;
 pub const DEFAULT_BG_BLUR: f32 = 10.3;
-/// Behind-window frost: unset means on only where it has been seen to
-/// render right, which is KWin today. niri answers with xray blur, one
-/// frozen copy of the wallpaper behind every window.
+/// Behind-window frost, drawn by Windows behind each card. Unset means on.
 pub const COMPOSITOR_BLUR_KEY: &str = "ui_compositor_blur";
 const ANIMATIONS_KEY: &str = "animations_enabled";
 /// The hint lines and the author link, on unless the user turned them off.

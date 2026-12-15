@@ -1008,7 +1008,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             description: description.into(),
-            platforms: vec!["linux".into()],
+            platforms: vec!["windows".into()],
             requires: Vec::new(),
             files: vec![format!("{id}.toml")],
             bin: Vec::new(),

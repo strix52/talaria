@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn a_blocks_terminal_editor_opens_in_the_users_terminal() {
-        // Run bare, nvim gets no terminal and Cmd+E looks like it did nothing.
+        // Run bare, nvim gets no terminal and Ctrl+E looks like it did nothing.
         let block = block("[projects]\ndir = \"~/dev\"\nedit = \"nvim {path}\"\n");
         let tools = Tools {
             terminal: Some("wezterm".into()),
@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn a_verb_the_block_does_not_declare_falls_through_untouched() {
-        // Declaring `terminal` must not change what Cmd+E does.
+        // Declaring `terminal` must not change what Ctrl+E does.
         let block = block("[projects]\ndir = \"~/dev\"\nterminal = \"tmux new\"\n");
         let fell_through = resolve_for_row(
             "edit",

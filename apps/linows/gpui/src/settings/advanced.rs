@@ -791,7 +791,7 @@ impl Settings {
 
     fn frost_hint(&self) -> &'static str {
         if !crate::blur::is_supported() {
-            return "Your compositor does not offer it; Talaria stays clear glass";
+            return "Windows can't draw it here; Talaria stays clear glass";
         }
         if self.compositor_blur_on() {
             "Frosted by Windows behind each card; turn off to see through"

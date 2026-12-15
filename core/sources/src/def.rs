@@ -230,7 +230,7 @@ pub(crate) const KEY_APPLIES: &str = "applies";
 pub(crate) const KEY_SCOPE: &str = "scope";
 
 /// The standard things a user does to a row. Each has one key across the whole
-/// app, so Cmd+E edits whatever the row is and wherever it came from. A block
+/// app, so Ctrl+E edits whatever the row is and wherever it came from. A block
 /// only names the ones whose command differs from the global default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Verbs {

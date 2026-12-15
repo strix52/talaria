@@ -56,8 +56,8 @@ pub const QUERY_SETTINGS_HINTS: [&str; 7] = [
     "bluetooth",
     "privacy",
     "sound",
-    // macOS 26 folded the Screen Saver pane into Wallpaper, so "screen saver"
-    // no longer matches any pane title and only the aliases can carry it.
+    // Windows keeps the screen saver under Lock screen, with no page of its
+    // own, so the word only lifts settings rows.
     "screensaver",
 ];
 

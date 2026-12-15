@@ -270,7 +270,7 @@ impl Settings {
         KeyOutcome::Consumed
     }
 
-    /// The pinned app chord is set by its modifiers alone. Super+digit is the compositor's.
+    /// The pinned app chord is set by its modifiers alone. Win+digit belongs to the Windows taskbar.
     pub fn record_modifiers(&mut self, m: gpui::Modifiers, cx: &mut Context<Launcher>) {
         let Some(id) = self
             .recorder
