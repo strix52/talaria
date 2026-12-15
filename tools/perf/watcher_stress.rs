@@ -246,7 +246,7 @@ fn simulate_after(
 fn sync_client_scenario() -> Vec<SimEvent> {
     let mut out = Vec::new();
     let mut t = 1_000.0;
-    let docs = PathBuf::from("/home/u/Documents");
+    let docs = PathBuf::from("C:/Users/u/Documents");
     while t < SCENARIO_SECS * 1000.0 {
         out.push(SimEvent {
             t_ms: t,
@@ -269,7 +269,7 @@ fn sync_client_scenario() -> Vec<SimEvent> {
 /// noisy; the final rename to the real filename is not.
 fn active_downloader_scenario() -> Vec<SimEvent> {
     let mut out = Vec::new();
-    let dl = PathBuf::from("/home/u/Downloads");
+    let dl = PathBuf::from("C:/Users/u/Downloads");
     // Browsers don't fire a per-byte Create, but they do fire renames each
     // time the file is opened/closed. Model ~12 such events plus 1 final.
     for i in 0..12 {
@@ -312,7 +312,7 @@ fn apt_install_burst_scenario() -> Vec<SimEvent> {
 /// non-noisy. Files root.
 fn vim_edit_storm_scenario() -> Vec<SimEvent> {
     let mut out = Vec::new();
-    let docs = PathBuf::from("/home/u/Documents");
+    let docs = PathBuf::from("C:/Users/u/Documents");
     let mut t = 1_000.0;
     while t < SCENARIO_SECS * 1000.0 {
         out.push(SimEvent {
@@ -348,7 +348,7 @@ fn vim_edit_storm_scenario() -> Vec<SimEvent> {
 /// are tagged `DeepFiles` and the simulator drops them in the AFTER pass.
 fn deep_tree_scenario() -> Vec<SimEvent> {
     let mut out = Vec::new();
-    let nm = PathBuf::from("/home/u/Documents/project/node_modules");
+    let nm = PathBuf::from("C:/Users/u/Documents/project/node_modules");
     // 500 events evenly over 30 seconds.
     for i in 0..500 {
         out.push(SimEvent {
