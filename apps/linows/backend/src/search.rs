@@ -114,7 +114,7 @@ pub fn record_usage_for_query(
     });
 
     if found {
-        let _ = crate::kept_store::with_store(|store| {
+        let _ = crate::kept_store::write(|store| {
             let usage = store.record_usage_event(candidate_id, action);
             let pick = pick_key.map_or(Ok(()), |key| store.record_query_pick(&key, candidate_id));
             usage.and(pick)
