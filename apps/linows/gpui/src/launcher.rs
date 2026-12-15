@@ -2192,12 +2192,9 @@ impl Launcher {
             .flex()
             .flex_col()
             .min_w_0()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .child(row.title.clone()),
-            )
+            // Regular, as all of Talaria's text: the brighter colour sets the
+            // title apart from its muted context line.
+            .child(div().truncate().child(row.title.clone()))
             .when(!context.is_empty(), |col| {
                 col.child(muted_text(context, th).truncate())
             });

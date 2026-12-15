@@ -136,10 +136,11 @@ pub const DEFAULT_RADIUS_SCALE: f32 = 1.5;
 pub const DEFAULT_INNER_GAP: f32 = 7.0;
 /// "Let the theme decide", the config's spelling of no family.
 pub const SYSTEM_FONT: &str = "system-ui";
-pub const PLATFORM_FONT: &str = "Segoe UI";
 /// Kindle reads as paper, so it asks for a serif.
 const KINDLE_FONT: &str = "Noto Serif";
 /// Bundled in the exe (see `fonts.rs`), so it never falls back on Windows.
+/// Every theme but Kindle reads in it, body text included, unless the user
+/// names another font.
 pub(crate) const PLATFORM_MONO: &str = "OpenMono Kinky";
 
 /// One preset's palette, plus the triplets the config is seeded with.
@@ -591,7 +592,7 @@ impl Theme {
         let font_family: SharedString = match get("ui_font_name").filter(|f| *f != SYSTEM_FONT) {
             Some(family) => family.to_string().into(),
             None if preset.serif => KINDLE_FONT.into(),
-            None => PLATFORM_FONT.into(),
+            None => PLATFORM_MONO.into(),
         };
         let text = rgba(
             triplet("ui_font", preset.font),
@@ -948,6 +949,19 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Theme::from_entries(&entries)
+    }
+
+    #[test]
+    fn the_body_text_is_the_bundled_mono_unless_a_font_is_named() {
+        assert_eq!(theme(&[]).font_family.as_ref(), PLATFORM_MONO);
+        assert_eq!(
+            theme(&[("ui_font_name", SYSTEM_FONT)]).font_family.as_ref(),
+            PLATFORM_MONO
+        );
+        assert_eq!(
+            theme(&[("ui_font_name", "Inter")]).font_family.as_ref(),
+            "Inter"
+        );
     }
 
     #[test]

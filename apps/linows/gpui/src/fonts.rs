@@ -1,5 +1,6 @@
-//! Windows uses gpui’s system font discovery for body text. The mono face
-//! ships inside the exe, so it looks the same on every machine.
+//! The UI's face, OpenMono Kinky, ships inside the exe, so it looks the same
+//! on every machine. A font the user names comes from gpui's system font
+//! discovery.
 
 use std::borrow::Cow;
 
