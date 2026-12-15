@@ -646,6 +646,7 @@ fn main() {
         .run(move |cx: &mut App| {
             // Hiding the launcher closes its only window; the process stays.
             cx.set_quit_mode(QuitMode::Explicit);
+            fonts::register_bundled(cx);
             cx.set_global(shell.clone());
             cx.spawn(async move |cx| {
                 while let Ok(command) = rx.recv().await {

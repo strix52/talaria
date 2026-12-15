@@ -126,7 +126,8 @@ pub const SYSTEM_FONT: &str = "system-ui";
 pub const PLATFORM_FONT: &str = "Segoe UI";
 /// Kindle reads as paper, so it asks for a serif.
 const KINDLE_FONT: &str = "Noto Serif";
-const PLATFORM_MONO: &str = "Cascadia Code";
+/// Bundled in the exe (see `fonts.rs`), so it never falls back on Windows.
+const PLATFORM_MONO: &str = "OpenMono Kinky";
 
 /// One preset's palette, plus the triplets the config is seeded with.
 #[derive(Clone)]

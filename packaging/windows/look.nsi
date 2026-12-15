@@ -44,6 +44,8 @@ Section "Install"
   File "/oname=${EXE}" "${BINARY}"
   File "..\..\LICENSE"
   File "..\..\NOTICE"
+  ; The bundled mono font's license travels with the exe.
+  File "/oname=OFL-OpenMonoKinky.txt" "..\..\apps\linows\gpui\fonts\OpenMonoKinky\OFL.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\${EXE}"
@@ -66,6 +68,7 @@ Section "Uninstall"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
+  Delete "$INSTDIR\OFL-OpenMonoKinky.txt"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${PRODUCT}.lnk"
   ; The app registers its own autostart entry under this name.
