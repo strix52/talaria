@@ -139,6 +139,9 @@ pub const SELECTION_BAR_W: f32 = 3.0;
 pub const SELECTION_BAR_H: f32 = 18.0;
 /// The search field's selected text: the accent, washed.
 const TEXT_SELECTION_ALPHA: f32 = 0.35;
+/// A key chip's fill, the text colour washed: the 3% control fill left the
+/// chip invisible on the glass.
+const KEY_FILL_ALPHA: f32 = 0.09;
 pub const DEFAULT_TINT_OPACITY: f32 = 0.96;
 pub const DEFAULT_FONT_OPACITY: f32 = 0.96;
 /// A 1 px low-alpha hairline, as Windows 11 draws round a flyout.
@@ -734,6 +737,11 @@ impl Theme {
     pub fn row_divider(&self) -> Rgba {
         let divider = self.divider();
         veil(divider, divider.alpha * ROW_DIVIDER_OPACITY)
+    }
+
+    /// A key chip in the shortcuts list.
+    pub fn key_fill(&self) -> Rgba {
+        veil(self.text, KEY_FILL_ALPHA)
     }
 
     /// Selected text in the search field.

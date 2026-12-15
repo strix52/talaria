@@ -332,9 +332,9 @@ const MAX_ITEMS: usize = 9;
 /// Easy-to-reach keys first; the picked set is then shown in ascending order.
 const EASINESS_ORDER: [u8; 9] = [1, 2, 3, 9, 8, 4, 7, 6, 5];
 const GAP: f32 = 8.0;
-const BADGE: f32 = 14.0;
-const BADGE_OFFSET: f32 = -4.0;
-const BADGE_FONT: f32 = 9.0;
+const BADGE: f32 = 16.0;
+const BADGE_OFFSET: f32 = -5.0;
+const BADGE_FONT: f32 = 11.0;
 const ICON_OPACITY: f32 = 0.82;
 const SCRIM_ALPHA: f32 = 0.72;
 
