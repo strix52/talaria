@@ -1135,11 +1135,11 @@ run = "git for-each-ref --format='{\"id\":\"%(refname:short)\"}' refs/heads"
             [
                 "branches",
                 "drop-branch",
-                "ghostty",
                 "hosts",
                 "optimize",
                 "projects",
                 "repos",
+                "terminal-here",
                 "work"
             ]
         );
