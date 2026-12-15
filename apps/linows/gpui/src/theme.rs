@@ -118,7 +118,7 @@ const BLUR_STYLE_KEY: &str = "ui_blur_style";
 /// The old "Acrylic" styles. They saved a Blur Opacity under the theme's
 /// floor, so a config that still names one is raised to the floor.
 pub const RETIRED_BLUR_STYLES: [&str; 2] = ["balanced", "soft"];
-/// The Blur Opacity the Mica style wrote before the glass pass. It meant
+/// The Blur Opacity the high-contrast style wrote before the glass pass. It meant
 /// "the default", so a saved 0.95 reads as unset and gets today's default.
 const OLD_DEFAULT_BLUR_OPACITY: f32 = 0.95;
 /// Where frost shows through, a card's whole face (tint and control fill
@@ -138,7 +138,7 @@ const GLASS_ACCENT_CONTRAST: f32 = 3.0;
 pub const SELECTION_BAR_W: f32 = 3.0;
 pub const SELECTION_BAR_H: f32 = 18.0;
 /// The search field's selected text: the accent, washed.
-const TEXT_SELECTION_ALPHA: f32 = 0.35;
+const TEXT_SELECTION_ALPHA: f32 = 0.22;
 /// A key chip's fill, the text colour washed: the 3% control fill left the
 /// chip invisible on the glass.
 const KEY_FILL_ALPHA: f32 = 0.09;
@@ -499,6 +499,9 @@ pub struct Theme {
     pub panel_fill: Rgba,
     pub control_fill: Rgba,
     pub selection_fill: Rgba,
+    /// The selection bar's colour: the accent, or the text colour where the
+    /// accent can't read on the selected row.
+    pub selection_mark: Rgba,
     pub border: Rgba,
     pub accent: Rgba,
     pub success: Rgba,
@@ -650,14 +653,24 @@ impl Theme {
         };
         let tint_rgb = rgba(triplet("ui_tint", tint_fallback), 1.0);
         let tint_opacity = num("ui_tint_opacity", tint_op);
-        let default_blur_opacity = glass_floor(
-            tint_rgb,
-            preset.control,
-            [text, secondary, muted],
-            preset.selection,
-            preset.accent,
-        )
-        .map_or(1.0, |floor| {
+        // The selection bar is drawn in the accent wherever the accent can
+        // read on the selected row; a theme whose selection is itself a
+        // strong accent fill (Liquid) draws it in the text colour instead.
+        let floor_with = |mark| {
+            glass_floor(
+                tint_rgb,
+                preset.control,
+                [text, secondary, muted],
+                preset.selection,
+                preset.accent,
+                mark,
+            )
+        };
+        let (selection_mark, floor) = match floor_with(preset.accent) {
+            Some(floor) => (preset.accent, Some(floor)),
+            None => (text, floor_with(text)),
+        };
+        let default_blur_opacity = floor.map_or(1.0, |floor| {
             if tint_opacity <= 0.0 {
                 return DEFAULT_BLUR_OPACITY;
             }
@@ -689,6 +702,7 @@ impl Theme {
             panel_fill: preset.panel,
             control_fill: preset.control,
             selection_fill: preset.selection,
+            selection_mark,
             border: rgba(
                 triplet("ui_border", border_fallback),
                 num("ui_border_opacity", border_op),
@@ -947,14 +961,17 @@ fn contrast(a: Rgba, b: Rgba) -> f32 {
 /// The least whole-face alpha, in hundredths, at which a card of this tint
 /// and control fill keeps `[text, secondary, faint]` readable over the
 /// worst desktop: white behind a dark tint, black behind a light one. The
-/// selected row's title counts as text and the accent as a graphic. None
-/// when even a solid card falls short; the colours are then the user's.
+/// selected row's title counts as text, its context line (drawn in the
+/// secondary tone there) as faint text, and the accent and the selection
+/// bar's `mark` as graphics. None when even a solid card falls short; the
+/// colours are then the user's.
 fn glass_floor(
     tint: Rgba,
     control: Rgba,
     [text, secondary, faint]: [Rgba; 3],
     selection: Rgba,
     accent: Rgba,
+    mark: Rgba,
 ) -> Option<f32> {
     let desktop = if luminance(tint) > 0.5 {
         Rgba::new(0.0, 0.0, 0.0, 1.0)
@@ -966,11 +983,14 @@ fn glass_floor(
         let seen = over(card, desktop);
         let reads = |ink: Rgba, need: f32| contrast(over(ink, seen), seen) >= need;
         let selected = over(selection, seen);
+        let reads_selected = |ink: Rgba, need: f32| contrast(over(ink, selected), selected) >= need;
         reads(text, GLASS_TEXT_CONTRAST)
             && reads(secondary, GLASS_TEXT_CONTRAST)
             && reads(faint, GLASS_FAINT_CONTRAST)
             && reads(accent, GLASS_ACCENT_CONTRAST)
-            && contrast(over(text, selected), selected) >= GLASS_TEXT_CONTRAST
+            && reads_selected(text, GLASS_TEXT_CONTRAST)
+            && reads_selected(secondary, GLASS_FAINT_CONTRAST)
+            && reads_selected(mark, GLASS_ACCENT_CONTRAST)
     })
 }
 
@@ -1145,19 +1165,50 @@ mod tests {
         assert!(contrast(over(th.accent, selected), selected) >= GLASS_ACCENT_CONTRAST);
     }
 
+    /// The selected row's context line and its bar, over the worst desktop
+    /// at each theme's own default face. Liquid's own Tint Opacity (0.78)
+    /// sits under its floor, which caps its face, so it is left out.
+    #[test]
+    fn every_preset_keeps_its_selected_row_readable() {
+        for id in PRESET_IDS.into_iter().filter(|id| *id != "liquid") {
+            let th = glass(&[("ui_theme", id)]);
+            let desktop = if luminance(th.tint) > 0.5 {
+                Rgba::new(0.0, 0.0, 0.0, 1.0)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 1.0)
+            };
+            let seen = over(th.card_face(), desktop);
+            let selected = over(th.selection_fill, seen);
+            let ratio = |ink: Rgba| contrast(over(ink, selected), selected);
+            assert!(ratio(th.text_secondary) >= GLASS_FAINT_CONTRAST, "{id}");
+            assert!(ratio(th.selection_mark) >= GLASS_ACCENT_CONTRAST, "{id}");
+        }
+        assert_eq!(glass(&[]).selection_mark, glass(&[]).accent);
+        let liquid = glass(&[("ui_theme", "liquid")]);
+        assert_eq!(liquid.selection_mark, liquid.text);
+    }
+
     #[test]
     fn every_preset_still_has_a_readable_floor() {
         for id in PRESET_IDS {
             let preset = preset(id);
             let text = Rgba::new(preset.font[0], preset.font[1], preset.font[2], 1.0);
-            let floor = glass_floor(
-                Rgba::new(preset.tint[0], preset.tint[1], preset.tint[2], 1.0),
-                preset.control,
-                [text, opaque(preset.secondary), opaque(preset.muted)],
-                preset.selection,
-                preset.accent,
+            let floor_with = |mark| {
+                glass_floor(
+                    Rgba::new(preset.tint[0], preset.tint[1], preset.tint[2], 1.0),
+                    preset.control,
+                    [text, opaque(preset.secondary), opaque(preset.muted)],
+                    preset.selection,
+                    preset.accent,
+                    mark,
+                )
+            };
+            assert!(
+                floor_with(preset.accent)
+                    .or_else(|| floor_with(text))
+                    .is_some(),
+                "{id}"
             );
-            assert!(floor.is_some(), "{id}");
         }
     }
 

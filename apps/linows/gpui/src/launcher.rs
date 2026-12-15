@@ -2196,7 +2196,7 @@ impl Launcher {
             // title apart from its muted context line.
             .child(div().truncate().child(row.title.clone()))
             .when(!context.is_empty(), |col| {
-                col.child(muted_text(context, th).truncate())
+                col.child(row_note(context, selected, th).truncate())
             });
         let picture = rowicon::picture(
             &row.icon,
@@ -2238,7 +2238,7 @@ impl Launcher {
             .child(picture)
             .child(self.glide("shift", i, selected, text, motion::TITLE_SHIFT))
             .when(!row.kind_label.is_empty(), |el| {
-                el.child(muted_text(row.kind_label.clone(), th))
+                el.child(row_note(row.kind_label.clone(), selected, th))
             })
             .when(self.picked.contains(row), |el| el.child(picked::check(th)));
         // The row sits over its gap, with the hairline in the gap: hidden
@@ -2722,7 +2722,7 @@ impl Launcher {
         }
         let follow = self.follow_pill.clone();
         let colour = theme::hsla_of(th.selection_fill);
-        let bar = theme::hsla_of(th.accent);
+        let bar = theme::hsla_of(th.selection_mark);
         let radius = th.control_radius();
         let shown = self.picked().is_some();
         canvas(
@@ -2880,6 +2880,12 @@ fn muted_text(text: impl Into<SharedString>, th: &Theme) -> Div {
         .text_size(px(th.font_size - 1.0))
         .text_color(th.text_muted)
         .child(text.into())
+}
+
+/// A row's context line or kind label: muted, but in the secondary tone on
+/// the selected row, where the faint tone loses contrast over the selection.
+fn row_note(text: impl Into<SharedString>, selected: bool, th: &Theme) -> Div {
+    muted_text(text, th).when(selected, |el| el.text_color(th.text_secondary))
 }
 
 /// The glyph a row wears until its picture lands, in the accent like the
