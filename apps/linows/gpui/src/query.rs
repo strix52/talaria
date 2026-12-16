@@ -121,12 +121,37 @@ fn plain(query: &str) -> Vec<Row> {
     if let Some(answer) = calc::calc_inline(query) {
         rows.insert(0, Row::calc(trimmed, answer));
     }
+    prepend_settings(&mut rows, trimmed);
     rows
+}
+
+fn prepend_settings(rows: &mut Vec<Row>, query: &str) {
+    if ["settings", "talaria settings", "preferences", "config"]
+        .iter()
+        .any(|alias| query.eq_ignore_ascii_case(alias))
+    {
+        rows.insert(0, Row::settings());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_aliases_put_talaria_settings_first() {
+        for alias in ["settings", "Talaria Settings", "preferences", "config"] {
+            let mut rows = vec![Row::url("https://example.com", "", i64::MAX)];
+            prepend_settings(&mut rows, alias);
+            assert_eq!(rows[0].title, "Settings");
+            assert_eq!(rows[0].kind_label, "Talaria");
+            assert!(matches!(rows[0].open, crate::rows::Open::Settings));
+        }
+
+        let mut rows = Vec::new();
+        prepend_settings(&mut rows, "network settings");
+        assert!(rows.is_empty());
+    }
 
     #[test]
     fn a_search_that_went_stale_before_its_turn_never_runs() {

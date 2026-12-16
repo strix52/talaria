@@ -62,7 +62,6 @@ const SUGGESTIONS_GAP: f32 = 4.0;
 const SUGGESTIONS_PADDING: f32 = 4.0;
 
 const THEME_KEY: &str = "ui_theme";
-const SURFACE_KEY: &str = "ui_surface";
 const LIQUID: &str = "liquid";
 const FONT_NAME_KEY: &str = "ui_font_name";
 const BLUR_STYLE_KEY: &str = "ui_blur_style";
@@ -71,7 +70,7 @@ const SETTINGS_BLUR_KEY: &str = "settings_blur_multiplier";
 const SETTINGS_BLUR_DEFAULT: f32 = 1.0;
 
 const THEMES: &[Option_] = &[
-    (theme::DEFAULT_THEME, "Glass"),
+    (theme::DEFAULT_THEME, "Dark"),
     (theme::SYSTEM_THEME, "System"),
     ("catppuccin", "Catppuccin"),
     ("tokyo-night", "Tokyo Night"),
@@ -101,22 +100,18 @@ const BAR_SCRIPT_COMMAND_MAX_W: f32 = 320.0;
 const BAR_SCRIPT_PENDING: &str = "Runs when the launcher opens";
 const BAR_SCRIPT_SILENT: &str = "Printed nothing";
 const BAR_SCRIPT_COPIED: &str = "Script output copied";
-/// Every style keeps the text readable: none goes below the theme's own
-/// floor. "Acrylic" was a thinner tint, not Windows' Acrylic layer, and over
-/// a white desktop it dropped text to 3:1 and less; its saved spellings are
-/// rewritten to Glass on load (see `retire_old_blur_style`).
+/// Image tint presets stay at or above the theme's readability floor.
 const BLUR_STYLES: &[Option_] = &[
-    ("high_contrast", "Glass"),
-    ("dense", "Glass (Denser)"),
+    ("high_contrast", "High Contrast"),
+    ("dense", "Denser"),
     ("solid", "Solid"),
 ];
 const BLUR_STYLE_HINTS: [&str; 3] = [
-    "The thinnest glass your theme's text reads on",
-    "Less of the desktop shows through",
-    "No desktop shows through",
+    "The lightest tint that keeps theme text readable",
+    "Less of the background image shows through",
+    "Use the full theme tint strength",
 ];
-/// What each style does to Blur Opacity: the theme's floor, a step above it,
-/// or none of the desktop.
+/// Image tint strength for each preset.
 #[derive(Clone, Copy)]
 enum StyleOpacity {
     Floor,
@@ -238,13 +233,13 @@ static TINT: [Slider; 4] = [
 ];
 static BLUR_OPACITY: Slider = unit(
     BLUR_OPACITY_KEY,
-    "Blur Opacity",
+    "Image Tint Strength",
     theme::DEFAULT_BLUR_OPACITY,
     Slot::BlurOpacity,
 );
 static SETTINGS_BLUR: Slider = Slider {
     key: SETTINGS_BLUR_KEY,
-    label: "Settings Blur",
+    label: "Settings Tint",
     range: Range {
         min: 0.4,
         max: 1.0,
@@ -324,9 +319,8 @@ static SLIDERS: [&Slider; 18] = [
 ];
 
 /// The keys this screen owns besides the sliders'.
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 5] = [
     THEME_KEY,
-    SURFACE_KEY,
     FONT_NAME_KEY,
     BLUR_STYLE_KEY,
     bar_slot::SLOT_KEY,
@@ -834,7 +828,6 @@ impl Settings {
             }
         }
         self.set(THEME_KEY, id);
-        self.set(SURFACE_KEY, if id == LIQUID { LIQUID } else { "" });
         self.apply(cx);
     }
 
@@ -1208,23 +1201,27 @@ impl Settings {
             .child(self.slider_row(&CORNER_RADIUS, th, cx))
             .child(controls::divider(th))
             .child(controls::section("Tint Color", th))
-            .children(TINT.iter().map(|s| self.slider_row(s, th, cx)))
-            .child(controls::section("Blur", th))
-            .child(self.slider_row(&BLUR_OPACITY, th, cx))
-            .child(self.slider_row(&SETTINGS_BLUR, th, cx))
-            .child(
-                controls::row("Blur Style", th)
-                    .child(self.select_control(
-                        "settings-blur-style",
-                        BLUR_STYLES,
-                        BLUR_STYLES[blur_style].0,
-                        BLUR_STYLE_KEY,
-                        Settings::pick_blur_style,
-                        th,
-                        cx,
-                    ))
-                    .child(controls::hint(BLUR_STYLE_HINTS[blur_style], th)),
-            )
+            .children(TINT[..3].iter().map(|s| self.slider_row(s, th, cx)))
+            // The cards are solid unless a background image is behind them,
+            // so every see-through control waits for one.
+            .when(self.get(theme::BG_IMAGE_KEY).is_some(), |el| {
+                el.child(self.slider_row(&TINT[3], th, cx))
+                    .child(self.slider_row(&SETTINGS_BLUR, th, cx))
+                    .child(self.slider_row(&BLUR_OPACITY, th, cx))
+                    .child(
+                        controls::row("Image Tint Preset", th)
+                            .child(self.select_control(
+                                "settings-blur-style",
+                                BLUR_STYLES,
+                                BLUR_STYLES[blur_style].0,
+                                BLUR_STYLE_KEY,
+                                Settings::pick_blur_style,
+                                th,
+                                cx,
+                            ))
+                            .child(controls::hint(BLUR_STYLE_HINTS[blur_style], th)),
+                    )
+            })
             .child(controls::section("Font", th))
             .child(self.font_row(th, cx))
             .child(self.slider_row(&FONT_SIZE, th, cx))
@@ -1455,9 +1452,7 @@ fn format_value(value: f32, decimals: usize) -> String {
     format!("{value:.decimals$}")
 }
 
-/// A retired "Acrylic" style reads as Glass, the first style, with the Blur
-/// Opacity it wrote cleared so the theme's floor applies. The theme already
-/// draws it that way; this makes the screen show it and Save Config keep it.
+/// Map retired image tint presets to High Contrast and use its default tint.
 fn retire_old_blur_style(entries: &mut HashMap<String, String>) {
     if entries
         .get(BLUR_STYLE_KEY)

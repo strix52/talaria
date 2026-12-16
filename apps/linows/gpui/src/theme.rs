@@ -75,8 +75,7 @@ pub const CARET_HEIGHT: f32 = 1.2;
 
 // Floating layout: the gap is every seam, bar to tiles and tile to tile.
 pub const ROW_INSET: f32 = 6.0;
-pub const HINT_INSET: f32 = 4.0;
-pub const HINT_INSET_BOTTOM: f32 = 2.0;
+pub const FOOTER_PADDING_Y: f32 = 7.0;
 /// The leading of every small label, hint and info line (the webview's
 /// `line-height: 1.2` on `.hint-bar`, `.ctl-label` and the info rows).
 pub const LABEL_LINE_HEIGHT: f32 = 1.2;
@@ -96,8 +95,7 @@ const TOP_GLOW_ALPHA: f32 = 0.05;
 const TOP_GLOW_ALPHA_ON_LIGHT: f32 = 0.25;
 const DIVIDER_ALPHA: f32 = 0.32;
 
-/// Windows 11's dark glass: a neutral near-black face, white text and a
-/// hairline edge, so the frost behind it is what colours the panel.
+/// A neutral near-black face, white text and a hairline edge.
 pub const DEFAULT_THEME: &str = "glass";
 pub const CUSTOM_THEME: &str = "custom";
 pub const BG_IMAGE_KEY: &str = "ui_bg_image";
@@ -106,8 +104,6 @@ pub const BG_OPACITY_KEY: &str = "ui_bg_opacity";
 pub const BG_BLUR_KEY: &str = "ui_bg_blur";
 pub const DEFAULT_BG_OPACITY: f32 = 0.62;
 pub const DEFAULT_BG_BLUR: f32 = 10.3;
-/// Behind-window frost, drawn by Windows behind each card. Unset means on.
-pub const COMPOSITOR_BLUR_KEY: &str = "ui_compositor_blur";
 const ANIMATIONS_KEY: &str = "animations_enabled";
 /// The hint lines and the author link, on unless the user turned them off.
 const HINTS_KEY: &str = "hints_enabled";
@@ -122,7 +118,7 @@ pub const RETIRED_BLUR_STYLES: [&str; 2] = ["balanced", "soft"];
 /// The Blur Opacity the high-contrast style wrote before the glass pass. It meant
 /// "the default", so a saved 0.95 reads as unset and gets today's default.
 const OLD_DEFAULT_BLUR_OPACITY: f32 = 0.95;
-/// Where frost shows through, a card's whole face (tint and control fill
+/// Over a background image, a card's whole face (tint and control fill
 /// together) is Tint Opacity times Blur Opacity. The default aims the face
 /// at about 60%, then rises per theme until the text reads; see
 /// [`glass_floor`]. A card with nothing behind it keeps Tint Opacity alone.
@@ -192,6 +188,16 @@ fn semantic_dark() -> [Rgba; 3] {
         c(166, 227, 161, 1.0),
         c(250, 179, 135, 1.0),
         c(243, 139, 168, 1.0),
+    ]
+}
+
+/// Windows 11's own status colours for dark apps: success, caution,
+/// critical. The other dark presets keep their palettes' own.
+fn semantic_fluent() -> [Rgba; 3] {
+    [
+        c(108, 203, 95, 1.0),
+        c(252, 225, 0, 1.0),
+        c(255, 153, 164, 1.0),
     ]
 }
 
@@ -307,7 +313,7 @@ fn presets() -> Vec<Preset> {
             // Windows' light accent on dark, a step paler: #60CDFF fell to
             // 2.98:1 on the thin face over a white desktop.
             accent: c(153, 235, 255, 1.0),
-            semantic: semantic_dark(),
+            semantic: semantic_fluent(),
             on_accent: c(0, 31, 43, 1.0),
             serif: false,
         },
@@ -600,7 +606,6 @@ fn system_preset(look: Option<SystemLook>) -> Preset {
             preset.selection,
             accent,
             accent,
-            false,
         )
     };
     // What the glass needs with no accent cost at all: the text colour as
@@ -617,7 +622,11 @@ fn system_preset(look: Option<SystemLook>) -> Preset {
         .map(|&[r, g, b]| c(r, g, b, 1.0))
         .collect();
     let palest = *shades.last().expect("four shades");
-    let lightened = (1..=10).map(|step| mix(opaque(text), palest, step as f32 / 10.0));
+    // Only dark glass lightens: on a light face the mix runs toward black
+    // ink and turns a pale accent (yellow) into mud, so light keeps
+    // `SYSTEM_LIGHT_ACCENT` when no Windows shade reads.
+    let steps = if look.light { 0 } else { 10 };
+    let lightened = (1..=steps).map(|step| mix(opaque(text), palest, step as f32 / 10.0));
     if let Some(accent) = shades
         .iter()
         .copied()
@@ -698,11 +707,9 @@ pub struct Theme {
     pub bg_opacity: f32,
     /// In pixels, the webview's `filter: blur()`.
     pub bg_blur: f32,
-    /// `ui_compositor_blur`: whether the frost behind the window is wanted.
-    pub compositor_blur: bool,
-    /// Frost behind the cards, the compositor's or the background picture's.
+    /// Whether the cards are drawn over a background image.
     /// The tint's alpha is then the whole face's, control fill included.
-    pub glass: bool,
+    has_bg_image: bool,
     /// Blur Opacity in effect: the config's, else this theme's
     /// [`DEFAULT_BLUR_OPACITY`] raised until its text reads.
     pub blur_opacity: f32,
@@ -731,11 +738,6 @@ pub fn preset_colours(id: &str) -> PresetColours {
         border: p.border,
         opacities: p.opacities,
     }
-}
-
-/// Where an unset `ui_compositor_blur` lands.
-pub fn compositor_blur_default() -> bool {
-    true
 }
 
 /// The config as last read from the file. Read at start and when the user
@@ -798,12 +800,7 @@ impl Theme {
             ]
         };
         let rgba = |[r, g, b]: [f32; 3], a: f32| Rgba::new(r, g, b, a);
-        let compositor_blur = match get(COMPOSITOR_BLUR_KEY) {
-            Some(set) => set != "false",
-            None => compositor_blur_default(),
-        };
-        let frost = get(BG_IMAGE_KEY).is_some() || (compositor_blur && crate::blur::can_frost());
-
+        let has_bg_image = get(BG_IMAGE_KEY).is_some();
         let font_family: SharedString = match get("ui_font_name").filter(|f| *f != SYSTEM_FONT) {
             Some(family) => family.to_string().into(),
             None if preset.serif => KINDLE_FONT.into(),
@@ -823,7 +820,7 @@ impl Theme {
         };
         // On glass the faint tones are drawn at full strength: whatever
         // shows through the card already takes contrast from them.
-        let (secondary, muted) = if frost {
+        let (secondary, muted) = if has_bg_image {
             (opaque(preset.secondary), opaque(preset.muted))
         } else {
             (preset.secondary, preset.muted)
@@ -834,13 +831,6 @@ impl Theme {
         // need a thicker face to read on the selected row than the text
         // colour does (Rosé Pine, Dracula, Kanagawa): then the bar takes the
         // text colour and the glass stays thinner.
-        // The Acrylic recipe is on the compositor's frost only; a background
-        // picture is drawn by Talaria with no luminosity layer.
-        let acrylic = frost
-            && get(BG_IMAGE_KEY).is_none()
-            && compositor_blur
-            && crate::blur::can_frost()
-            && crate::blur::acrylic();
         let floor_with = |mark| {
             glass_floor(
                 tint_rgb,
@@ -849,7 +839,6 @@ impl Theme {
                 preset.selection,
                 preset.accent,
                 mark,
-                acrylic,
             )
         };
         let (selection_mark, floor) = match (floor_with(preset.accent), floor_with(text)) {
@@ -876,12 +865,16 @@ impl Theme {
             .unwrap_or(default_blur_opacity);
 
         Self {
-            // Blur Opacity thins the tint only where there is frost to show
-            // through it, the compositor's or the background picture's;
-            // otherwise Tint Opacity alone decides, as the webview settled.
+            // Only a background image may show through the cards. With
+            // nothing behind them the face is solid: a thinner one would show
+            // the desktop unblurred.
             tint: veil(
                 tint_rgb,
-                tint_opacity * if frost { blur_opacity } else { 1.0 },
+                if has_bg_image {
+                    tint_opacity * blur_opacity
+                } else {
+                    1.0
+                },
             ),
             text,
             text_secondary: secondary,
@@ -911,29 +904,12 @@ impl Theme {
                 .unwrap_or_default(),
             bg_opacity: num(BG_OPACITY_KEY, DEFAULT_BG_OPACITY),
             bg_blur: num(BG_BLUR_KEY, DEFAULT_BG_BLUR),
-            compositor_blur,
-            glass: frost,
+            has_bg_image,
             blur_opacity,
             animations: get(ANIMATIONS_KEY) != Some("false"),
             hints: get(HINTS_KEY) != Some("false"),
             placeholder: get(PLACEHOLDER_KEY).unwrap_or_default().to_string().into(),
         }
-    }
-
-    /// The tint's colour without its alpha, the flood the Acrylic recipe
-    /// tones the backdrop toward.
-    pub fn tint_rgb(&self) -> [f32; 3] {
-        [
-            self.tint.color.red,
-            self.tint.color.green,
-            self.tint.color.blue,
-        ]
-    }
-
-    /// Frost actually behind the window: granted by the compositor and
-    /// wanted by the user.
-    pub fn frosted(&self) -> bool {
-        self.compositor_blur && crate::blur::can_frost()
     }
 
     /// Gap above zero floats the search bar and results. At zero search uses
@@ -991,6 +967,12 @@ impl Theme {
     pub fn declared_fill(&self) -> Rgba {
         veil(self.accent, DECLARED_FILL_ALPHA)
     }
+    /// Whether a background image sits behind the cards, the only thing
+    /// a thinner face may show.
+    pub fn has_bg_image(&self) -> bool {
+        self.has_bg_image
+    }
+
     pub fn declared_ring(&self) -> Rgba {
         veil(self.accent, DECLARED_RING_ALPHA)
     }
@@ -1002,11 +984,9 @@ impl Theme {
     }
 
     /// The top bar and results card: control fill over the tint (`.pane-tile`).
-    /// On glass the tint's alpha is the whole face's, so the tint under the
-    /// control fill thins until the two add up to it, and a card shows as
-    /// much of the frost as the framed panel does.
+    /// Over an image, the card and framed panel share the same face alpha.
     pub fn card_face(&self) -> Rgba {
-        if !self.glass {
+        if !self.has_bg_image {
             return over(self.control_fill, self.tint);
         }
         let under = veil(
@@ -1021,20 +1001,16 @@ impl Theme {
         luminance(self.tint) > 0.5
     }
 
-    /// A card's shadows: the glass edge inside it, and a drop shadow under
-    /// it. The drop shadow is off under a compositor blur: any shadow pixel
-    /// in a gap would be frosted with it (shadow or blur, not both).
+    /// The inset highlight and drop shadow for a card.
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
         let mut shadows = self.glass_edge();
-        if !self.frosted() {
-            shadows.push(BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, SHADOW_ALPHA).into(),
-                offset: point(px(0.0), px(SHADOW_OFFSET_Y)),
-                blur_radius: px(SHADOW_BLUR),
-                spread_radius: px(0.0),
-                inset: false,
-            });
-        }
+        shadows.push(BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, SHADOW_ALPHA).into(),
+            offset: point(px(0.0), px(SHADOW_OFFSET_Y)),
+            blur_radius: px(SHADOW_BLUR),
+            spread_radius: px(0.0),
+            inset: false,
+        });
         shadows
     }
 
@@ -1161,8 +1137,7 @@ fn contrast(a: Rgba, b: Rgba) -> f32 {
 /// selected row's title counts as text, its context line (drawn in the
 /// secondary tone there) as faint text, and the accent and the selection
 /// bar's `mark` as graphics. None when even a solid card falls short; the
-/// colours are then the user's. With `acrylic` the desktop is the one the
-/// Acrylic recipe hands the face: see [`worst_desktop`].
+/// colours are then the user's.
 fn glass_floor(
     tint: Rgba,
     control: Rgba,
@@ -1170,9 +1145,8 @@ fn glass_floor(
     selection: Rgba,
     accent: Rgba,
     mark: Rgba,
-    acrylic: bool,
 ) -> Option<f32> {
-    let desktop = worst_desktop(tint, acrylic);
+    let desktop = worst_background(tint);
     (0..=100).map(|i| i as f32 / 100.0).find(|&face| {
         let card = over(control, veil(tint, face_share(face, control.alpha)));
         let seen = over(card, desktop);
@@ -1189,53 +1163,14 @@ fn glass_floor(
     })
 }
 
-/// The desktop that leaves the least contrast behind a card of this tint:
-/// white behind a dark tint, black behind a light one. Under the Acrylic
-/// recipe the luminosity layer has already given it
-/// [`crate::blur::ACRYLIC_LUMINOSITY`] of the tint's brightness, so white
-/// behind dark glass reaches the face as a grey and the face can be thinner.
-/// The mix is taken in gamma and in linear light, whichever leaves less
-/// contrast, with the grain at its brightest (or darkest) on top.
-fn worst_desktop(tint: Rgba, acrylic: bool) -> Rgba {
-    let light_tint = luminance(tint) > 0.5;
-    let pole = if light_tint { 0.0 } else { 1.0 };
-    let level = if acrylic {
-        let share = crate::blur::ACRYLIC_LUMINOSITY;
-        let grain = crate::blur::ACRYLIC_NOISE;
-        let y = luminance(tint);
-        let gamma = pole + (y - pole) * share;
-        let linear = to_srgb(to_linear(pole) + (to_linear(y) - to_linear(pole)) * share);
-        if light_tint {
-            gamma.min(linear) * (1.0 - grain)
-        } else {
-            let v = gamma.max(linear);
-            v + (1.0 - v) * grain
-        }
-    } else {
-        pole
-    };
+fn worst_background(tint: Rgba) -> Rgba {
+    let level = if luminance(tint) > 0.5 { 0.0 } else { 1.0 };
     Rgba::new(level, level, level, 1.0)
-}
-
-fn to_linear(v: f32) -> f32 {
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn to_srgb(v: f32) -> f32 {
-    if v <= 0.003_130_8 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
 }
 
 /// Source-over, what the CSS gradient stacks resolve to on a transparent
 /// window. One flat colour per face keeps it a single quad.
-fn over(top: Rgba, bottom: Rgba) -> Rgba {
+pub(crate) fn over(top: Rgba, bottom: Rgba) -> Rgba {
     let alpha = top.alpha + bottom.alpha * (1.0 - top.alpha);
     if alpha == 0.0 {
         return Rgba::new(0.0, 0.0, 0.0, 0.0);
@@ -1299,8 +1234,7 @@ mod tests {
         );
     }
 
-    /// Frost from a background picture: the same glass as the compositor's,
-    /// and the one a test can turn on.
+    /// Build a theme with a background image.
     fn glass(pairs: &[(&str, &str)]) -> Theme {
         let mut pairs = pairs.to_vec();
         pairs.push((BG_IMAGE_KEY, "C:/pics/wall.png"));
@@ -1454,7 +1388,6 @@ mod tests {
                     preset.selection,
                     preset.accent,
                     mark,
-                    false,
                 )
             };
             assert!(
@@ -1509,42 +1442,11 @@ mod tests {
                 preset.selection,
                 accent,
                 accent,
-                false,
             )
         };
         assert_eq!(floor(preset.accent), floor(text));
         *SYSTEM_LOOK.write().unwrap() = Some(navy);
         assert!(glass(&[("ui_theme", SYSTEM_THEME)]).card_face().alpha <= 0.7);
-    }
-
-    /// The Acrylic layer turns white behind dark glass into a grey, so Glass
-    /// can thin out to the clamp; black behind light glass lifts the same way.
-    #[test]
-    fn under_acrylic_the_glass_is_sized_for_the_toned_desktop() {
-        let dark = worst_desktop(Rgba::new(0.06, 0.06, 0.07, 1.0), true);
-        assert!((0.5..0.8).contains(&dark.color.red), "{:?}", dark);
-        let light = worst_desktop(Rgba::new(0.96, 0.96, 0.97, 1.0), true);
-        assert!((0.3..0.6).contains(&light.color.red), "{:?}", light);
-        let glass = preset(DEFAULT_THEME);
-        let text = Rgba::new(1.0, 1.0, 1.0, 1.0);
-        let floor = |acrylic| {
-            glass_floor(
-                Rgba::new(glass.tint[0], glass.tint[1], glass.tint[2], 1.0),
-                glass.control,
-                [text, opaque(glass.secondary), opaque(glass.muted)],
-                glass.selection,
-                glass.accent,
-                glass.accent,
-                acrylic,
-            )
-            .expect("Glass has a floor")
-        };
-        assert!(floor(true) < floor(false));
-        assert!(
-            floor(true) <= DEFAULT_TINT_OPACITY * DEFAULT_BLUR_OPACITY,
-            "{}",
-            floor(true)
-        );
     }
 
     #[test]
@@ -1651,10 +1553,11 @@ mod tests {
     }
 
     #[test]
-    fn without_glass_the_tint_and_faint_text_keep_their_preset_alpha() {
-        let th = theme(&[("ui_theme", "kanagawa"), (COMPOSITOR_BLUR_KEY, "false")]);
-        assert!(!th.glass);
-        assert_eq!(th.tint.alpha, DEFAULT_TINT_OPACITY);
+    fn without_an_image_the_face_is_solid_and_faint_text_keeps_its_alpha() {
+        let th = theme(&[("ui_theme", "kanagawa"), ("ui_tint_opacity", "0.5")]);
+        assert!(!th.has_bg_image);
+        assert_eq!(th.tint.alpha, 1.0);
+        assert_eq!(th.card_face().alpha, 1.0);
         assert!(th.text_muted.alpha < 1.0);
         assert_eq!(glass(&[("ui_theme", "kanagawa")]).text_muted.alpha, 1.0);
     }
@@ -1665,7 +1568,7 @@ mod tests {
         let shadows = th.card_shadow();
         assert!(shadows[..2].iter().all(|s| s.inset));
         let drops: Vec<_> = shadows.iter().filter(|s| !s.inset).collect();
-        assert_eq!(drops.len(), if th.frosted() { 0 } else { 1 });
+        assert_eq!(drops.len(), 1);
         assert_eq!(th.glass_edge().len(), 2);
     }
 

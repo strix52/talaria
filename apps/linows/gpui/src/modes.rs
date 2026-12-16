@@ -2,13 +2,14 @@
 //! discovery menus. One enum rather than the webview's scattered booleans;
 //! the prefixes are spelled as `core/engine/src/modes.rs` spells them.
 
+use std::sync::Arc;
+
 use crate::commands::power;
 use crate::glyphs;
 use crate::rows::Row;
-use gpui::SharedString;
 use linows_backend::look_engine::config::{SCORE_SUBTITLE_CONTAINS, SCORE_TITLE_CONTAINS};
 
-use crate::shortcuts::{self, Hint, Piece};
+use crate::shortcuts::{self, Hint, HintItem, Piece};
 
 const DISCOVERY: char = '"';
 const COMMAND: char = ':';
@@ -68,21 +69,18 @@ impl Mode {
     }
 
     /// The footer line's per-mode hints.
-    pub fn hint(self) -> SharedString {
+    pub fn hint(self) -> Arc<[HintItem]> {
         match self {
             Self::Search | Self::Recent => &HINT_SEARCH,
             Self::PrefixMenu => &HINT_PREFIX_MENU,
             Self::CommandMenu => &HINT_COMMAND_MENU,
         }
-        .text()
+        .items()
     }
 }
 
 // The footer lines, their keys spelled by the catalog.
-static HINT_SEARCH: Hint = Hint::new(&[
-    Piece::Id(shortcuts::ACTIONS, "Actions"),
-    Piece::Id(shortcuts::HELP, "Help"),
-]);
+static HINT_SEARCH: Hint = Hint::new(&[Piece::Id(shortcuts::ACTIONS, "Actions")]);
 static HINT_PREFIX_MENU: Hint = Hint::new(&[
     Piece::Key("Enter", "Pick prefix"),
     Piece::Id(shortcuts::MOVE_ARROWS, "Move"),
@@ -364,5 +362,15 @@ mod tests {
         let rows = command_rows("latency");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "speed");
+    }
+
+    #[test]
+    fn search_hint_only_lists_actions() {
+        let items = Mode::Search.hint();
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0],
+            HintItem::Action { label, .. } if label.as_ref() == "Actions"
+        ));
     }
 }

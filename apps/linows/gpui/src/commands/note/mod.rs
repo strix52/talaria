@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use gpui::{Context, Div, Keystroke, Task, div, prelude::*, px};
 
+use crate::confirm::Confirm;
 use crate::controls;
+use crate::glyphs;
 use crate::launcher::Launcher;
 use crate::search::input_for;
 use crate::theme::{self, Theme};
@@ -28,7 +30,6 @@ pub struct Pad {
     active: Option<usize>,
     dirty: bool,
     timer: Option<Task<()>>,
-    confirm: bool,
     status: Option<String>,
     limit_hint: Option<Task<()>>,
 }
@@ -45,7 +46,6 @@ impl Pad {
             active: None,
             dirty: false,
             timer: None,
-            confirm: false,
             status: None,
             limit_hint: None,
         }
@@ -61,7 +61,6 @@ impl Pad {
         }
         self.status = None;
         self.limit_hint = None;
-        self.confirm = false;
         let previous = self.active.map(|index| self.notes[index].0);
         match self.store.list() {
             Ok(notes) => {
@@ -96,7 +95,6 @@ impl Pad {
         if self.active == Some(index) || !self.leave(cx) {
             return;
         }
-        self.confirm = false;
         self.status = None;
         self.limit_hint = None;
         if let Some(index) = self.notes.iter().position(|(other, _)| *other == id) {
@@ -108,7 +106,6 @@ impl Pad {
         if !self.leave(cx) {
             return;
         }
-        self.confirm = false;
         self.limit_hint = None;
         match self.store.create(text) {
             Ok(Some(id)) => {
@@ -147,30 +144,56 @@ impl Pad {
         }));
     }
 
+    /// Ctrl+Delete or the tab's ×: the launcher's confirm bar asks, as for
+    /// every other destructive step. Yes deletes the note asked about, even
+    /// if a click moved to another tab meanwhile.
     fn ask_delete(&mut self, cx: &mut Context<Launcher>) {
         self.limit_hint = None;
-        self.confirm = self.active.is_some();
-        cx.notify();
+        let Some(index) = self.active else {
+            return;
+        };
+        let (id, text) = self.notes[index].clone();
+        let name = title(&text).to_owned();
+        let launcher = cx.entity();
+        // Deferred: the launcher is mid-update while this pad runs.
+        cx.defer(move |cx| {
+            launcher.update(cx, |this, cx| {
+                this.ask(
+                    Confirm {
+                        title: "Delete this note?".into(),
+                        detail: name,
+                        glyph: Some(glyphs::TRASH),
+                        on_yes: Some(Box::new(move |this, cx| this.commands.note.delete(id, cx))),
+                    },
+                    cx,
+                );
+            });
+        });
     }
 
-    fn settle_delete(&mut self, delete: bool, cx: &mut Context<Launcher>) {
-        self.confirm = false;
-        if delete && let Some(index) = self.active {
-            match self.store.delete(self.notes[index].0) {
-                Ok(()) => {
+    fn delete(&mut self, id: NoteId, cx: &mut Context<Launcher>) {
+        let Some(index) = self.notes.iter().position(|(other, _)| *other == id) else {
+            return;
+        };
+        match self.store.delete(id) {
+            Ok(()) => {
+                let was_active = self.active == Some(index);
+                self.notes.remove(index);
+                if was_active {
                     self.timer = None;
                     self.dirty = false;
                     self.status = None;
-                    self.notes.remove(index);
                     if self.notes.is_empty() {
                         self.active = None;
                         self.editor.reset("", cx);
                     } else {
                         self.open(index.min(self.notes.len() - 1), cx);
                     }
+                } else if let Some(active) = self.active.filter(|&a| a > index) {
+                    self.active = Some(active - 1);
                 }
-                Err(err) => self.error("Could not delete the note", err, cx),
             }
+            Err(err) => self.error("Could not delete the note", err, cx),
         }
         cx.notify();
     }
@@ -254,14 +277,6 @@ impl Pad {
 
     pub fn key(&mut self, ks: &Keystroke, cx: &mut Context<Launcher>) -> KeyOutcome {
         use KeyOutcome::{Consumed, Exit, Pass};
-        if self.confirm {
-            match ks.key.as_str() {
-                "enter" => self.settle_delete(true, cx),
-                "escape" => self.settle_delete(false, cx),
-                _ => {}
-            }
-            return Consumed;
-        }
         if ks.key == "escape" {
             return Exit;
         }
@@ -351,31 +366,16 @@ pub fn panel(commands: &Commands, th: &Theme, cx: &mut Context<Launcher>) -> Div
                     ),
             )
         });
-    let notice = if pad.confirm {
-        Some(
+    let notice = pad
+        .status
+        .as_deref()
+        .or_else(|| pad.limit_hint.as_ref().map(|_| LIMIT_MESSAGE))
+        .map(|text| {
             div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .child(div().flex_1().child("Delete this note?"))
-                .child(button("confirm-note-delete", "Delete", th).on_click(
-                    cx.listener(|this, _, _, cx| this.commands.note.settle_delete(true, cx)),
-                ))
-                .child(button("cancel-note-delete", "Cancel", th).on_click(
-                    cx.listener(|this, _, _, cx| this.commands.note.settle_delete(false, cx)),
-                )),
-        )
-    } else {
-        pad.status
-            .as_deref()
-            .or_else(|| pad.limit_hint.as_ref().map(|_| LIMIT_MESSAGE))
-            .map(|text| {
-                div()
-                    .text_size(px(th.font_size - 1.0))
-                    .text_color(th.text_secondary)
-                    .child(text.to_owned())
-            })
-    };
+                .text_size(px(th.font_size - 1.0))
+                .text_color(th.text_secondary)
+                .child(text.to_owned())
+        });
     div()
         .size_full()
         .min_h_0()

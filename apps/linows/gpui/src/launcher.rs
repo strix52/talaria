@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, ClipboardItem, Context, Deferred, Div,
@@ -27,10 +27,9 @@ use crate::bg;
 use crate::bgimage::{self, Backdrop};
 use crate::bindings::{self, Scope};
 use crate::blocks;
-use crate::blur;
 use crate::commands::{self, Commands, KeyOutcome};
 use crate::config_list;
-use crate::confirm::{Confirm, OnYes};
+use crate::confirm::{CONFIRM_FALLBACK, Confirm, OnYes};
 use crate::glyphs;
 use crate::help::Help;
 use crate::icons::IconStore;
@@ -44,7 +43,7 @@ use crate::rowicon::{self, IconStyle};
 use crate::rows::{Open, Row};
 use crate::search::{Changed, SearchInput, input_for, search_field};
 use crate::settings::{self, Settings};
-use crate::shortcuts::{self, Hint, Piece};
+use crate::shortcuts::{self, Hint, HintItem, Piece};
 use crate::theme::{self, Theme};
 use crate::update::Update;
 use crate::{Shell, clipwrite, fonts, health, state as app_state};
@@ -97,6 +96,24 @@ static HINT_LEVEL: Hint = Hint::new(&[
     Piece::Id(shortcuts::ACTIONS, "Actions"),
     Piece::Id(shortcuts::BACK, "Back"),
 ]);
+const FOOTER_CONTEXT_DEFAULT: &str = "Talaria";
+const FOOTER_CONTEXT_HELP: &str = "Help";
+const FOOTER_CONTEXT_SETTINGS: &str = "Settings";
+const FOOTER_PADDING_X: f32 = theme::ROW_INSET + theme::ROW_PADDING_X;
+const FOOTER_GAP: f32 = 12.0;
+const FOOTER_BRAND_GAP: f32 = 6.0;
+const FOOTER_MARK: f32 = 13.0;
+const FOOTER_ACTION_GAP: f32 = 10.0;
+const FOOTER_CAP_GAP: f32 = 5.0;
+const FOOTER_DIVIDER_H: f32 = 12.0;
+const FOOTER_KEY_PADDING_X: f32 = 5.0;
+const FOOTER_KEY_PADDING_Y: f32 = 2.0;
+const FOOTER_KEY_SIZE_STEP: f32 = 3.0;
+const FOOTER_LABEL_SIZE_STEP: f32 = 2.0;
+const FOOTER_MIN_FONT: f32 = 9.0;
+const FOOTER_KEY_RADIUS_DIV: f32 = 1.5;
+/// Right clearance on a screen with a floating bottom-right button (Save Config).
+const FOOTER_FLOAT_CLEARANCE: f32 = 136.0;
 const BREADCRUMB_SEPARATOR: &str = "  \u{203a}  ";
 const TRASH_LABEL: &str = "Trash";
 /// The quick-folder pin for the OS trash: `Trash` here, `Recycle Bin` on
@@ -215,8 +232,8 @@ pub struct Launcher {
     was_home: bool,
     /// Bumped per confirm bar shown, keying its entrance.
     confirm_seq: u64,
-    /// When this window came up: the frost waits for the entrances.
-    shown_at: Instant,
+    /// Which confirm button has the keyboard: yes, else no. Enter answers it.
+    confirm_yes: bool,
     /// The last key pressed in this window. Ignore repeats without that press.
     pressed: Option<String>,
     _search: Option<Task<()>>,
@@ -268,18 +285,11 @@ impl Launcher {
             })
             .detach();
         }
-        // The compositor answers whether it frosts, and whether the Acrylic
-        // recipe built, only once a window is attached, and the face depends
-        // on both: resolve again, from the config already loaded, when an
-        // answer moved. The recipe is toned to the tint the theme has now and
-        // follows it on later frames.
-        let glass_before = (blur::can_frost(), blur::acrylic());
-        blur::attach_window(window, theme::get().tint_rgb());
         // The System theme follows a light/dark or accent change made while
         // Talaria was hidden.
         let system_moved = theme::system_look_moved()
             && theme::entries().get("ui_theme").map(String::as_str) == Some(theme::SYSTEM_THEME);
-        if (blur::can_frost(), blur::acrylic()) != glass_before || system_moved {
+        if system_moved {
             theme::install(Theme::from_config());
         }
 
@@ -322,7 +332,7 @@ impl Launcher {
             last_selected: 0,
             was_home: true,
             confirm_seq: 0,
-            shown_at: Instant::now(),
+            confirm_yes: false,
             pressed: None,
             version: 0,
             searching: false,
@@ -676,8 +686,13 @@ impl Launcher {
         // The confirm bar owns every key while it asks, over any screen.
         if self.confirm.is_some() {
             match ks.key.as_str() {
-                "y" | "enter" => self.settle_confirm(true, cx),
+                "y" => self.settle_confirm(true, cx),
                 "n" | "escape" => self.settle_confirm(false, cx),
+                "enter" => self.settle_confirm(self.confirm_yes, cx),
+                "left" | "right" | "up" | "down" | "tab" => {
+                    self.confirm_yes = !self.confirm_yes;
+                    cx.notify();
+                }
                 _ => {}
             }
             cx.stop_propagation();
@@ -882,7 +897,7 @@ impl Launcher {
     fn help_screen(&mut self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let body = self.help.render(th, &self.update, cx).into_any_element();
         let hint = self.help.hint();
-        self.screen(body, Some(hint), None, th, cx)
+        self.screen(body, FOOTER_CONTEXT_HELP, Some(hint), None, th, cx)
     }
 
     // --- Settings ----------------------------------------------------------------
@@ -1196,6 +1211,10 @@ impl Launcher {
                 }
             }
             Open::Command(_) => {}
+            Open::Settings if self.mode == Mode::Search && !self.searching => {
+                self.open_settings(cx);
+            }
+            Open::Settings => {}
         }
         true
     }
@@ -1531,6 +1550,9 @@ impl Launcher {
         self.close_menu();
         self.confirm = Some(confirm);
         self.confirm_seq += 1;
+        // No first, so a destructive step costs one more press than a
+        // double Enter. Y still answers yes in one press.
+        self.confirm_yes = false;
         cx.notify();
     }
 
@@ -1724,17 +1746,21 @@ impl Launcher {
         let Some(item) = menu.items.get(at).cloned() else {
             return;
         };
-        if let Some(pending) = menu.pending.take() {
-            self.close_menu();
-            if item.id == ActionId::Yes {
-                self.run_action(pending, cx);
-            }
-            cx.notify();
-            return;
-        }
-        if item.confirm.is_some() {
-            menu.ask(item.confirm, item.id);
-            cx.notify();
+        if let Some(question) = item.confirm {
+            let id = item.id;
+            self.ask(
+                Confirm {
+                    title: if question.is_empty() {
+                        CONFIRM_FALLBACK.into()
+                    } else {
+                        question
+                    },
+                    detail: item.title,
+                    glyph: None,
+                    on_yes: Some(Box::new(move |this, cx| this.run_action(id, cx))),
+                },
+                cx,
+            );
             return;
         }
         // The menu stays up while the connector plans.
@@ -1775,9 +1801,8 @@ impl Launcher {
                 }
             }
             ActionId::Target { block_id, name } => self.run_target(block_id, name, cx),
-            ActionId::RunPlan { plan, title } => self.run_planned(plan, title, cx),
-            // Asked in `activate_menu_item`, which still has the menu.
-            ActionId::Plan(_) | ActionId::Yes | ActionId::No => {}
+            // Planned in `activate_menu_item`, which still has the menu.
+            ActionId::Plan(_) => {}
         }
     }
 
@@ -1876,12 +1901,18 @@ impl Launcher {
                         cx,
                     );
                 }
-                // Asked in the menu rather than a modal, as a `then` target is.
+                // Asked in the confirm bar, as every other question is.
                 Performed::Asks(question) => {
-                    let mut menu = Menu::new(Vec::new());
-                    menu.ask(Some(question), ActionId::OpenConfirmed(panel_row.id));
-                    this.menu_token += 1;
-                    this.menu = Some(menu);
+                    let id = ActionId::OpenConfirmed(panel_row.id);
+                    this.ask(
+                        Confirm {
+                            title: question,
+                            detail: title,
+                            glyph: None,
+                            on_yes: Some(Box::new(move |this, cx| this.run_action(id, cx))),
+                        },
+                        cx,
+                    );
                 }
                 Performed::Done => {}
             },
@@ -1918,16 +1949,19 @@ impl Launcher {
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join(": ");
-                if let Some(menu) = this.menu.as_mut() {
-                    menu.ask_planned(
-                        question,
-                        ActionId::RunPlan {
-                            plan: planned.plan,
-                            title,
-                        },
-                    );
-                }
-                cx.notify();
+                let plan = planned.plan;
+                this.ask(
+                    Confirm {
+                        title: question,
+                        detail: String::new(),
+                        glyph: None,
+                        on_yes: Some(Box::new(move |this, cx| this.run_planned(plan, title, cx))),
+                    },
+                    cx,
+                );
+                // Yes first: the connector named exactly what will happen,
+                // where a declared `confirm` string cannot.
+                this.confirm_yes = true;
             },
         );
     }
@@ -1999,37 +2033,48 @@ impl Launcher {
     /// sidebar and panel inside, the hint as its footer.
     fn command_screen(&mut self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let body = self.commands.render(th, cx).into_any_element();
+        let context = self.commands.entry().title;
         let hint = self.commands.hint();
-        self.screen(body, Some(hint), None, th, cx)
+        self.screen(body, context, Some(hint), None, th, cx)
     }
 
     /// The settings screen in the same frame, its tint share applied.
     fn settings_screen(&mut self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let mut th = th.clone();
-        th.tint.alpha *= self.settings.tint_share();
+        if th.has_bg_image() {
+            th.tint.alpha *= self.settings.tint_share();
+        }
         let body = self
             .settings
             .render(&th, &self.update, cx)
             .into_any_element();
-        let hint = self.settings.hint();
+        let hint = self
+            .settings
+            .hint()
+            .map(|text| Arc::<[HintItem]>::from([HintItem::Text(text)]));
         // The question's bar takes the corner while it asks.
         let float = (self.confirm.is_none())
             .then(|| self.settings.save_float(&th, cx))
             .flatten();
-        self.screen(body, hint, float, &th, cx)
+        self.screen(body, FOOTER_CONTEXT_SETTINGS, hint, float, &th, cx)
     }
 
-    /// A framed screen with an optional footer hint and floating control.
+    /// A framed screen with an optional footer action bar and floating control.
     fn screen(
         &mut self,
         body: AnyElement,
-        hint: Option<SharedString>,
+        context: &'static str,
+        hint: Option<Arc<[HintItem]>>,
         float: Option<AnyElement>,
         th: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
         let radius = th.tile_radius();
-        let frosted = th.frosted();
+        let clearance = if float.is_some() {
+            FOOTER_FLOAT_CLEARANCE
+        } else {
+            0.0
+        };
         // A toast floats over the card where it floats over the rows; the
         // sticky notice takes a place in the flow above the card.
         let toast = self.banner.showing_toast();
@@ -2055,10 +2100,11 @@ impl Launcher {
         // the keys dispatch from, so this root must track that handle.
         let focus_handle = self.focus_target(cx);
         let seq = self.confirm_seq;
+        let yes_focused = self.confirm_yes;
         let confirm = self
             .confirm
             .as_ref()
-            .map(|confirm| confirm.render(seq, th, cx).into_any_element());
+            .map(|confirm| confirm.render(seq, yes_focused, th, cx).into_any_element());
         div()
             .size_full()
             .font_family(th.font_family.clone())
@@ -2068,7 +2114,6 @@ impl Launcher {
             .capture_key_down(cx.listener(Self::drop_stale_repeat))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
-            .child(blur_commit(frosted))
             .flex()
             .flex_col()
             .children(sticky_card)
@@ -2078,7 +2123,6 @@ impl Launcher {
                     .min_h_0()
                     .m(px(theme::CONTENT_PADDING))
                     .flex()
-                    .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
                     .child(
                         card(div(), th, radius)
                             .flex_1()
@@ -2088,15 +2132,10 @@ impl Launcher {
                             .flex()
                             .flex_col()
                             .child(div().flex_1().min_h_0().child(body))
-                            .children(hint.filter(|_| th.hints).map(|hint| {
-                                div()
-                                    .px(px(theme::ROW_PADDING_X + theme::ROW_INSET))
-                                    .pt(px(theme::HINT_INSET))
-                                    .pb(px(theme::HINT_INSET_BOTTOM + theme::ROW_INSET))
-                                    .line_height(px(hint_line_height(th)))
-                                    .flex()
-                                    .child(muted_text(hint, th))
-                            }))
+                            .children(
+                                hint.filter(|_| th.hints)
+                                    .map(|items| action_bar(context, &items, clearance, th)),
+                            )
                             .children(float),
                     ),
             )
@@ -2104,11 +2143,10 @@ impl Launcher {
             .children(confirm)
     }
 
-    /// Floating, the bar is its own frosted tile; seated (gap 0 with a
+    /// Floating, the bar is its own tile; seated (gap 0 with a
     /// query), it is the framed panel's header, flush, with a hairline
     /// under it, the inset moved into its padding so the text keeps its place.
     fn top_bar(&mut self, seated: bool, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let fade = blur::surfaces_fade(th.frosted());
         let bar_h = theme::TOP_ROW_HEIGHT + 2.0 * theme::INPUT_PADDING_Y;
         let crumbs = self.levels.breadcrumb();
         let placeholder = if crumbs.is_empty() {
@@ -2162,7 +2200,6 @@ impl Launcher {
         // The bar rises in place, so its slot is fixed and the body below
         // does not move with it.
         let spawn = motion::dur(motion::SPAWN_MS);
-        let radius = th.bar_radius();
         div()
             .relative()
             .h(px(bar_h))
@@ -2170,24 +2207,18 @@ impl Launcher {
             .when(!seated, |el| {
                 el.mx(px(theme::CONTENT_PADDING))
                     .mt(px(theme::CONTENT_PADDING))
-                    .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
             })
             .child(
                 bar.with_animation("top-bar", Animation::new(spawn), move |bar, t| {
                     let t = motion::curve(t);
-                    bar.opacity(if fade { t.min(1.0) } else { 1.0 })
+                    bar.opacity(t.min(1.0))
                         .top(px(motion::rise(0.0, motion::SPAWN_RISE, t)))
                 }),
             )
     }
 
-    fn footer(&self, hint: SharedString, th: &Theme) -> Div {
-        div()
-            .px(px(theme::ROW_PADDING_X))
-            .pt(px(theme::HINT_INSET))
-            .pb(px(theme::HINT_INSET_BOTTOM))
-            .line_height(px(hint_line_height(th)))
-            .child(muted_text(hint, th))
+    fn footer(&self, items: &[HintItem], th: &Theme) -> Div {
+        action_bar(FOOTER_CONTEXT_DEFAULT, items, 0.0, th)
     }
 
     fn row(&self, i: usize, row: &Row, th: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -2389,53 +2420,62 @@ impl Launcher {
             .child(self.selection_pill(th, cx))
             .child(list);
 
-        let hint = if self.levels.is_active() {
-            HINT_LEVEL.text()
-        } else if self.rows.is_empty()
-            && (!self.searching || self.no_results_shown)
-            && self.mode == Mode::Search
-        {
-            HINT_EMPTY.text()
-        } else {
-            self.mode.hint()
-        };
+        let empty_search = self.rows.is_empty() && (!self.searching || self.no_results_shown);
+        let hint_items = results_footer_items(
+            self.mode,
+            self.selected_row().map(|row| &row.open),
+            self.levels.is_active(),
+            empty_search,
+        );
 
         let picks = (!self.mode.is_menu())
             .then(|| self.picked.strip(&self.icons, th, cx))
             .flatten();
 
-        // One floating card: rows, then the hint as the card's own footer.
+        // One floating card: padded rows above, then a full-width action bar
+        // as the card's own footer.
         let radius = th.tile_radius();
-        let fade = blur::surfaces_fade(th.frosted());
+        let list_body = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .px(px(theme::ROW_INSET))
+            .pt(px(theme::ROW_INSET))
+            .pb(px(if th.hints {
+                theme::ROW_SPACING
+            } else {
+                theme::ROW_INSET
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(theme::ROW_SPACING))
+            .children(picks)
+            .map(|body| {
+                if self.rows.is_empty() && self.searching && !self.no_results_shown {
+                    body.child(div().flex_1())
+                } else if self.rows.is_empty() {
+                    body.child(self.empty_state(th)).child(div().flex_1())
+                } else {
+                    body.child(list)
+                }
+            });
         let results_card = div()
             .relative()
             .when(!seated, |el| card(el, th, radius))
-            .px(px(theme::ROW_INSET))
-            .pt(px(theme::ROW_INSET))
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(theme::ROW_SPACING))
-            .children(picks)
-            .map(|card| {
-                if self.rows.is_empty() && self.searching && !self.no_results_shown {
-                    card.child(div().flex_1())
-                } else if self.rows.is_empty() {
-                    card.child(self.empty_state(th)).child(div().flex_1())
-                } else {
-                    card.child(list)
-                }
-            })
-            .when(th.hints, |card| card.child(self.footer(hint, th)))
+            .child(list_body)
+            .when(th.hints, |card| card.child(self.footer(&hint_items, th)))
             // The results rise in once when search starts.
             .with_animation(
                 ("results-in", self.results_epoch),
                 Animation::new(motion::dur(motion::RESULTS_IN_MS)),
                 move |card, t| {
                     let t = motion::curve(t);
-                    card.opacity(if fade { t } else { 1.0 })
+                    card.opacity(t)
                         .top(px(motion::rise(0.0, motion::RESULTS_IN_RISE, t)))
                 },
             );
@@ -2451,16 +2491,9 @@ impl Launcher {
                     .mt(px(th.inner_gap))
                     .mb(px(theme::CONTENT_PADDING))
                     .gap(px(th.inner_gap))
-                    .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
             })
             .child(results_card)
             .children(menu)
-    }
-}
-
-impl Drop for Launcher {
-    fn drop(&mut self) {
-        blur::detach();
     }
 }
 
@@ -2495,9 +2528,7 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let frosted = th.frosted();
         motion::sync(th.animations, cx);
-        self.arm_frost(blur::surfaces_fade(frosted), window, cx);
         self.prepare_backdrop(&th, window, cx);
         let home = self.at_home(cx);
         let focus_handle = self.input.read(cx).focus_handle.clone();
@@ -2521,7 +2552,7 @@ impl Launcher {
             return self.command_screen(&th, cx).into_any_element();
         }
         // Gap 0 with a query: the classic framed panel. The resting home
-        // keeps the frosted bar in both modes.
+        // keeps the bar in both modes.
         let seated = !th.floating() && !home;
         let below = if home {
             div().into_any_element()
@@ -2567,7 +2598,6 @@ impl Launcher {
                         .min_h_0()
                         .m(px(theme::CONTENT_PADDING))
                         .flex()
-                        .on_children_prepainted(move |cards, _, _| mark_cards(&cards, radius))
                         .child(
                             panel(div(), &th, radius)
                                 .flex_1()
@@ -2589,7 +2619,6 @@ impl Launcher {
         // gpui 0.2.2 has no element scale, and an inset in its place relayouts
         // every card each frame. Fade the window and animate the bar separately.
         let arrive = motion::dur(motion::ARRIVE_MS);
-        let fade = blur::surfaces_fade(frosted);
 
         div()
             .when(crate::probe_wanted(), |root| root.child(pace_probe()))
@@ -2601,17 +2630,16 @@ impl Launcher {
             .capture_key_down(cx.listener(Self::drop_stale_repeat))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
-            .child(blur_commit(frosted))
             .child(div().size_full().child(body).with_animation(
                 "arrive",
                 Animation::new(arrive),
-                move |root, t| root.opacity(if fade { motion::curve(t) } else { 1.0 }),
+                move |root, t| root.opacity(motion::curve(t)),
             ))
             .children(toast_card)
             .children(
                 self.confirm
                     .as_ref()
-                    .map(|confirm| confirm.render(self.confirm_seq, &th, cx)),
+                    .map(|confirm| confirm.render(self.confirm_seq, self.confirm_yes, &th, cx)),
             )
             .into_any_element()
     }
@@ -2640,65 +2668,12 @@ fn hide_app(name: &str) -> Result<bool, String> {
 }
 
 thread_local! {
-    /// Card bounds gathered during one prepaint pass; the root hands them to
-    /// the compositor once every card is placed.
-    static BLUR_FRAME: RefCell<Vec<blur::Patch>> = const { RefCell::new(Vec::new()) };
-    static FROST: Cell<bool> = const { Cell::new(false) };
-}
-
-fn mark_cards(cards: &[Bounds<Pixels>], radius: f32) {
-    if FROST.get() {
-        mark_region(cards, radius);
-    }
-}
-
-fn mark_region(cards: &[Bounds<Pixels>], radius: f32) {
-    BLUR_FRAME.with_borrow_mut(|frame| {
-        for card in cards {
-            blur::mark(frame, card, radius);
-        }
-    });
-}
-
-/// Sends the region as the last deferred draw, after deferred cards (the
-/// toast) have marked themselves.
-fn blur_commit(frosted: bool) -> impl IntoElement {
-    deferred(canvas(
-        move |_, _, _| commit_blur_region(frosted),
-        |_, _, _, _| {},
-    ))
-    .priority(usize::MAX)
-}
-
-/// The frame's cards to the compositor; none when the frost is off, so the
-/// desktop shows sharp behind the tint.
-fn commit_blur_region(frosted: bool) {
-    let frame = BLUR_FRAME.take();
-    if frosted {
-        blur::set_tint(theme::get().tint_rgb());
-    }
-    blur::set_region(if frosted { frame } else { Vec::new() });
-}
-
-thread_local! {
     /// The background picture for this frame's cards, set before any card
     /// is built.
     static BACKDROP: RefCell<Option<Arc<Backdrop>>> = const { RefCell::new(None) };
 }
 
 impl Launcher {
-    /// The compositor frosts a region the moment it is set, so a card that
-    /// fades would sit frosted before it shows. Its region waits for the
-    /// bar spawn to finish. Cards that arrive opaque frost at once.
-    fn arm_frost(&self, fade: bool, window: &mut Window, cx: &App) {
-        let still = !fade || cx.reduce_motion();
-        let frost = still || self.shown_at.elapsed() >= motion::dur(motion::SPAWN_MS);
-        if !frost {
-            window.request_animation_frame();
-        }
-        FROST.set(frost);
-    }
-
     /// The pill under the selected row: its top glides on a `Transition`
     /// when the selection moves and jumps when the rows are new, and the
     /// paint reads the list's scroll offset so it stays on its row.
@@ -2869,11 +2844,145 @@ fn toast_float(card: Div, th: &Theme) -> Deferred {
     )
 }
 
-fn hint_line_height(th: &Theme) -> f32 {
-    (th.font_size - 1.0) * theme::LABEL_LINE_HEIGHT
+fn results_footer_items(
+    mode: Mode,
+    selected: Option<&Open>,
+    in_level: bool,
+    empty_search: bool,
+) -> Vec<HintItem> {
+    if in_level {
+        return HINT_LEVEL.items().to_vec();
+    }
+    if empty_search && mode == Mode::Search {
+        return HINT_EMPTY.items().to_vec();
+    }
+    if matches!(mode, Mode::Search | Mode::Recent) {
+        let mut items = Vec::with_capacity(2);
+        if let Some(open) = selected {
+            items.push(HintItem::Action {
+                key: "Enter".into(),
+                label: open.verb().into(),
+            });
+        }
+        items.extend(mode.hint().iter().cloned());
+        return items;
+    }
+    mode.hint().to_vec()
 }
 
-/// The frosted card face shared by the bar, the tiles and the results card,
+/// The bottom action bar shared by the results card and the full-card screens:
+/// muted mark and context on the left, right-aligned key caps and labels on
+/// the right, with a hairline between the primary action and the rest.
+fn action_bar(context: &'static str, items: &[HintItem], right_clearance: f32, th: &Theme) -> Div {
+    let label_size = (th.font_size - FOOTER_LABEL_SIZE_STEP).max(FOOTER_MIN_FONT);
+    let label_line_h = label_size * theme::LABEL_LINE_HEIGHT;
+    let left = div()
+        .flex()
+        .items_center()
+        .gap(px(FOOTER_BRAND_GAP))
+        .flex_shrink_0()
+        .child(
+            svg()
+                .path(glyphs::MARK)
+                .size(px(FOOTER_MARK))
+                .text_color(th.text_muted),
+        )
+        .child(
+            div()
+                .text_size(px(label_size))
+                .line_height(px(label_line_h))
+                .text_color(th.text_muted)
+                .whitespace_nowrap()
+                .child(context),
+        );
+
+    let split_after_primary =
+        items.len() > 1 && matches!(items.first(), Some(HintItem::Action { .. }));
+    let mut actions: Vec<AnyElement> =
+        Vec::with_capacity(items.len() + usize::from(split_after_primary));
+    for (i, item) in items.iter().enumerate() {
+        if i == 1 && split_after_primary {
+            actions.push(
+                div()
+                    .w(px(1.0))
+                    .h(px(FOOTER_DIVIDER_H))
+                    .flex_shrink_0()
+                    .bg(th.border)
+                    .into_any_element(),
+            );
+        }
+        let el = match item {
+            HintItem::Action { key, label } => div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(FOOTER_CAP_GAP))
+                .child(footer_key_cap(key.clone(), th))
+                .child(
+                    div()
+                        .text_size(px(label_size))
+                        .line_height(px(label_line_h))
+                        .text_color(th.text_muted)
+                        .whitespace_nowrap()
+                        .child(label.clone()),
+                ),
+            // Short notes beside key caps stay on one line; a lone note
+            // (a settings hint) may be long, so it truncates instead.
+            HintItem::Text(text) => div()
+                .when(items.len() > 1, |el| el.flex_shrink_0().whitespace_nowrap())
+                .when(items.len() <= 1, |el| el.min_w_0().truncate())
+                .text_size(px(label_size))
+                .line_height(px(label_line_h))
+                .text_color(th.text_muted)
+                .child(text.clone()),
+        };
+        actions.push(el.into_any_element());
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .border_t(px(1.0))
+        .border_color(th.border)
+        .pl(px(FOOTER_PADDING_X))
+        .pr(px(FOOTER_PADDING_X + right_clearance))
+        .py(px(theme::FOOTER_PADDING_Y))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(FOOTER_GAP))
+        .child(left)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(FOOTER_ACTION_GAP))
+                .children(actions),
+        )
+}
+
+fn footer_key_cap(key: SharedString, th: &Theme) -> Div {
+    let size = (th.font_size - FOOTER_KEY_SIZE_STEP).max(FOOTER_MIN_FONT);
+    div()
+        .px(px(FOOTER_KEY_PADDING_X))
+        .py(px(FOOTER_KEY_PADDING_Y))
+        .rounded(px(th.chip_radius() / FOOTER_KEY_RADIUS_DIV))
+        .bg(th.key_fill())
+        .border(px(1.0))
+        .border_color(th.border)
+        .font_family(th.mono_family.clone())
+        .text_size(px(size))
+        .line_height(px(size * theme::LABEL_LINE_HEIGHT))
+        .text_color(th.text_secondary)
+        .whitespace_nowrap()
+        .flex_shrink_0()
+        .child(key)
+}
+
+/// The card face shared by the bar, the tiles and the results card,
 /// with its slice of the background picture under whatever the caller adds.
 fn card(el: Div, th: &Theme, radius: f32) -> Div {
     el.bg(th.card_face())
@@ -2964,5 +3073,53 @@ mod tests {
         assert_eq!(digit_key("9"), Some(9));
         assert_eq!(digit_key("0"), None);
         assert_eq!(digit_key("a"), None);
+    }
+
+    #[test]
+    fn search_footer_prepends_primary_action_when_a_row_is_selected() {
+        let open_path = Open::Path { usage: "open_app" };
+        let items = results_footer_items(Mode::Search, Some(&open_path), false, false);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0],
+            HintItem::Action {
+                key: "Enter".into(),
+                label: "Open".into(),
+            }
+        );
+        assert!(matches!(
+            &items[1],
+            HintItem::Action { label, .. } if label.as_ref() == "Actions"
+        ));
+
+        let calc = Open::Calc { raw: "42".into() };
+        let items = results_footer_items(Mode::Search, Some(&calc), false, false);
+        assert_eq!(
+            items[0],
+            HintItem::Action {
+                key: "Enter".into(),
+                label: "Copy".into(),
+            }
+        );
+
+        let no_row = results_footer_items(Mode::Search, None, false, false);
+        assert_eq!(no_row.len(), 1);
+        assert!(matches!(
+            &no_row[0],
+            HintItem::Action { label, .. } if label.as_ref() == "Actions"
+        ));
+
+        let empty = results_footer_items(Mode::Search, None, false, true);
+        assert_eq!(empty[0], HintItem::Text("No match".into()));
+
+        let level = results_footer_items(Mode::Search, Some(&open_path), true, false);
+        assert!(matches!(
+            &level[0],
+            HintItem::Action { label, .. } if label.as_ref() == "Actions"
+        ));
+        assert!(matches!(
+            &level[1],
+            HintItem::Action { label, .. } if label.as_ref() == "Back"
+        ));
     }
 }

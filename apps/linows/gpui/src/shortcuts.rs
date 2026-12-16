@@ -2,7 +2,7 @@
 //! the footer hints. The macOS `ShortcutCatalog`. A row with a `bindings`
 //! definition shows its live chord; `keys` is the default.
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::prelude::*;
 use gpui::{Div, SharedString, div, px};
@@ -111,6 +111,18 @@ pub fn keys(id: &str) -> String {
     }
     bindings
         .display(id)
+        .unwrap_or_else(|| entry(id).map_or_else(|| id.to_string(), |e| e.keys.clone()))
+}
+
+/// The primary key a row is on now: the first chord when a binding lists
+/// alternatives (so `Ctrl+K / Ctrl+J` reads as `Ctrl+K`).
+pub fn primary_keys(id: &str) -> String {
+    let bindings = bindings::get();
+    if id == TOGGLE_LAUNCHER {
+        return bindings.launcher.clone();
+    }
+    bindings
+        .primary_display(id)
         .unwrap_or_else(|| entry(id).map_or_else(|| id.to_string(), |e| e.keys.clone()))
 }
 
@@ -271,6 +283,7 @@ fn build() -> Vec<Group> {
                     ":cmd args",
                     "Jump straight into a command, e.g. :calc 2+2",
                 ),
+                Entry::new("command.switchArrows", "Up / Down", "Switch command"),
                 Entry::new("command.switchTab", "Tab / Shift+Tab", "Switch command"),
                 Entry::new(
                     "command.switchByIndex",
@@ -306,6 +319,16 @@ pub enum Piece {
     Text(&'static str),
 }
 
+/// One resolved item for the action bar footer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HintItem {
+    Action {
+        key: SharedString,
+        label: SharedString,
+    },
+    Text(SharedString),
+}
+
 pub const HINT_SEP: &str = " \u{2022} ";
 
 fn hint(pieces: &[Piece]) -> String {
@@ -320,10 +343,33 @@ fn hint(pieces: &[Piece]) -> String {
         .join(HINT_SEP)
 }
 
+fn hint_items(pieces: &[Piece]) -> Arc<[HintItem]> {
+    pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Id(id, label) => HintItem::Action {
+                key: primary_keys(id).into(),
+                label: (*label).into(),
+            },
+            Piece::Key(keys, label) => HintItem::Action {
+                key: (*keys).into(),
+                label: (*label).into(),
+            },
+            Piece::Text(text) => HintItem::Text((*text).into()),
+        })
+        .collect()
+}
+
+struct CachedHint {
+    revision: u64,
+    text: SharedString,
+    items: Arc<[HintItem]>,
+}
+
 /// A footer line, built again after a rebind.
 pub struct Hint {
     pieces: &'static [Piece],
-    cache: Mutex<Option<(u64, SharedString)>>,
+    cache: Mutex<Option<CachedHint>>,
 }
 
 impl Hint {
@@ -334,17 +380,30 @@ impl Hint {
         }
     }
 
-    pub fn text(&self) -> SharedString {
+    fn resolve(&self) -> (SharedString, Arc<[HintItem]>) {
         let revision = bindings::revision();
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((built, text)) = &*cache
-            && *built == revision
+        if let Some(built) = &*cache
+            && built.revision == revision
         {
-            return text.clone();
+            return (built.text.clone(), Arc::clone(&built.items));
         }
         let text: SharedString = hint(self.pieces).into();
-        *cache = Some((revision, text.clone()));
-        text
+        let items = hint_items(self.pieces);
+        *cache = Some(CachedHint {
+            revision,
+            text: text.clone(),
+            items: Arc::clone(&items),
+        });
+        (text, items)
+    }
+
+    pub fn text(&self) -> SharedString {
+        self.resolve().0
+    }
+
+    pub fn items(&self) -> Arc<[HintItem]> {
+        self.resolve().1
     }
 }
 
@@ -506,6 +565,43 @@ mod tests {
             "Enter: Open \u{2022} Y: Confirm \u{2022} No match"
         );
         assert_eq!(LINE.text(), LINE.text());
+    }
+
+    #[test]
+    fn hint_items_keep_typed_pieces_and_only_first_alias() {
+        static LINE: Hint = Hint::new(&[
+            Piece::Id(ACTIONS, "Actions"),
+            Piece::Id(MOVE_ARROWS, "Move"),
+            Piece::Key("Enter", "Open"),
+            Piece::Text("No match"),
+        ]);
+        let items = LINE.items();
+        assert_eq!(items.len(), 4);
+        assert_eq!(
+            items[0],
+            HintItem::Action {
+                key: primary_keys(ACTIONS).into(),
+                label: "Actions".into(),
+            }
+        );
+        if let HintItem::Action { key, .. } = &items[0] {
+            assert!(!key.contains(" / "), "unexpected alias in {key}");
+        }
+        assert_eq!(
+            items[1],
+            HintItem::Action {
+                key: "Up / Down".into(),
+                label: "Move".into(),
+            }
+        );
+        assert_eq!(
+            items[2],
+            HintItem::Action {
+                key: "Enter".into(),
+                label: "Open".into(),
+            }
+        );
+        assert_eq!(items[3], HintItem::Text("No match".into()));
     }
 
     #[test]

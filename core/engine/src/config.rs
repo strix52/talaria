@@ -571,7 +571,7 @@ pub fn default_config_contents() -> String {
     let file_roots = platform::file_scan_root_suffixes().join(",");
     let launcher_hotkey_section = launcher_hotkey_config_section();
     format!(
-        "# look configuration\n\
+        "# Talaria configuration\n\
 # Generated on first launch. Edit values, then reload with Ctrl+Shift+;.\n\
 \n\
 # Backend indexing (file_scan_depth: 1-12, file_scan_limit: 500-50000)\n\
@@ -597,8 +597,6 @@ lazy_indexing_enabled=true\n\
 # Desktop and Downloads. false shows no files there; :files <name> searches\n\
 # every indexed file either way.\n\
 quick_search_files=true\n\
-# Reserved for older configuration files. Windows names are indexed as provided.\n\
-localized_app_names=false\n\
 skip_dir_names=node_modules,target,build,dist,old firefox data,vendor,out,coverage,tmp,cache,venv\n\
 \n\
 # How long the main query survives while Talaria is hidden, in seconds. 0 clears\n\
@@ -617,7 +615,7 @@ search_placeholder=Type whatever you want\n\
 web_search_engine=google\n\
 \n\
 {launcher_hotkey_section}\
-# Preferred tools, by name (nvim, zed, ghostty, nautilus), not a command.\n\
+# Preferred tools, by name (Notepad, Visual Studio Code, Windows Terminal, File Explorer), not a command.\n\
 # Empty changes nothing. Editing uses text_editor on a file and code_editor on\n\
 # a folder; one of the two covers both. Used by the row's action menu and by\n\
 # Ctrl+E / Ctrl+T.\n\
@@ -1429,9 +1427,19 @@ mod tests {
 
         config.apply_from_file(&tmp);
         assert!(config.localized_app_names);
-        assert!(default_config_contents().contains("localized_app_names=false"));
+        assert!(!default_config_contents().contains("localized_app_names="));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn obsolete_compositor_blur_key_is_not_backfilled() {
+        let defaults = default_config_contents();
+        assert!(!defaults.contains("ui_compositor_blur="));
+        assert_eq!(
+            missing_default_entries(&format!("{defaults}\nui_compositor_blur=true\n"), &defaults),
+            ""
+        );
     }
 
     #[test]

@@ -28,6 +28,8 @@ at commit `3aec137` and resolve conflicts by hand.
 | Ctrl+N launches a new app instance | [PR #785](https://github.com/kunkka19xx/look/pull/785), [issue #578](https://github.com/kunkka19xx/look/issues/578) |
 | Windows hide on blur | [PR #783](https://github.com/kunkka19xx/look/pull/783) |
 | Query-aware ranking | [Issue #784](https://github.com/kunkka19xx/look/issues/784) |
+| Keep the empty search state steady while typing | [PR #800](https://github.com/kunkka19xx/look/pull/800) |
+| Reuse the SQLite connection for URL history | [PR #802](https://github.com/kunkka19xx/look/pull/802) |
 
 ## Upstream sync
 
@@ -60,16 +62,10 @@ too; take only the Windows parts of a commit.
   > Advanced > Files in quick search (`quick_search_files`) turns those files
   off. `:files <name>` searches every indexed file.
 
-## Planned
-
-- Talaria brand assets
-
 ## Later
 
-Ideas kept for after the current work. Neither is being built.
+An idea kept for after the current work.
 
 - Whole-disk search through [Everything](https://www.voidtools.com/), beyond the
   indexed folders `:files` covers. It would only ever be reached through a
   command, typed with a leading `:`, and never appears in quick search.
-- A liquid-glass lens: a card edge that bends what is behind it, beyond the
-  current frost, tint, rim and highlight.

@@ -12,7 +12,6 @@ use gpui::{Context, Div, SharedString, div, prelude::*, px};
 use linows_backend::sources::{self, RowArgs};
 use linows_backend::tools;
 
-use crate::confirm::CONFIRM_FALLBACK;
 use crate::launcher::Launcher;
 use crate::rows::{Open, Row};
 use crate::shortcuts;
@@ -29,7 +28,6 @@ pub const BANNER_SECONDS: f32 = 2.4;
 /// The menu's own, short ones.
 pub const MENU_BANNER_SECONDS: f32 = 1.2;
 pub const EMPTY: &str = "Nothing to do here";
-const CANCEL: &str = "Cancel";
 const SYSTEM_FILE_MANAGER: &str = "Explorer";
 
 const MENU_PADDING: f32 = 6.0;
@@ -61,13 +59,6 @@ pub enum ActionId {
     /// A verb the connector behind the row plans: the question comes from
     /// it, so this asks rather than performs.
     Plan(String),
-    /// A plan the connector made, once the user said yes.
-    RunPlan {
-        plan: u64,
-        title: String,
-    },
-    Yes,
-    No,
 }
 
 #[derive(Clone, Debug)]
@@ -370,45 +361,11 @@ pub fn descriptors(row: &Row, ancestors: String, query: String) -> Vec<MenuItem>
 pub struct Menu {
     pub items: Vec<MenuItem>,
     pub focused: usize,
-    pub pending: Option<ActionId>,
 }
 
 impl Menu {
     pub fn new(items: Vec<MenuItem>) -> Self {
-        Self {
-            items,
-            focused: 0,
-            pending: None,
-        }
-    }
-
-    /// Swap to the question: picking it is the only yes, and focus starts on
-    /// Cancel so a destructive action costs one more press than a double
-    /// Enter.
-    pub fn ask(&mut self, question: Option<String>, action: ActionId) {
-        self.items = vec![
-            MenuItem {
-                id: ActionId::Yes,
-                title: question.unwrap_or_else(|| CONFIRM_FALLBACK.to_string()),
-                chord: SharedString::default(),
-                confirm: None,
-            },
-            MenuItem {
-                id: ActionId::No,
-                title: CANCEL.into(),
-                chord: SharedString::default(),
-                confirm: None,
-            },
-        ];
-        self.focused = 1;
-        self.pending = Some(action);
-    }
-
-    /// The question a connector computed. Starts on Yes, since it names what
-    /// will happen where a declared `confirm` string cannot.
-    pub fn ask_planned(&mut self, question: String, action: ActionId) {
-        self.ask(Some(question), action);
-        self.focused = 0;
+        Self { items, focused: 0 }
     }
 
     /// Wraps at both ends, so holding one direction cycles.
@@ -549,39 +506,5 @@ mod tests {
         assert!(!applies(EDIT, "app"));
         assert!(applies(EDIT, "folder"));
         assert!(applies(TERMINAL, "action"));
-    }
-
-    #[test]
-    fn the_question_starts_on_cancel() {
-        let mut menu = Menu::new(Vec::new());
-        menu.ask(
-            Some("Delete main?".into()),
-            ActionId::Target {
-                block_id: "b".into(),
-                name: "Drop".into(),
-            },
-        );
-        assert_eq!(menu.focused, 1);
-        assert_eq!(menu.items[0].id, ActionId::Yes);
-        menu.move_by(1);
-        assert_eq!(menu.focused, 0);
-    }
-
-    #[test]
-    fn a_planned_question_starts_on_yes() {
-        let mut menu = Menu::new(Vec::new());
-        menu.ask_planned(
-            "Archive: 3 issues".into(),
-            ActionId::RunPlan {
-                plan: 7,
-                title: "Archive".into(),
-            },
-        );
-        assert_eq!(menu.focused, 0);
-        assert_eq!(menu.items[0].title, "Archive: 3 issues");
-        assert!(matches!(
-            menu.pending,
-            Some(ActionId::RunPlan { plan: 7, .. })
-        ));
     }
 }

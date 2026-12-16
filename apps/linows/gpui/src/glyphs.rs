@@ -44,6 +44,8 @@ pub const INFO: &str = "icons/info.svg";
 pub const GAUGE: &str = "icons/gauge.svg";
 pub const SPARKLES: &str = "icons/sparkles.svg";
 pub const ARROW_UP_RIGHT: &str = "icons/arrow-up-right.svg";
+pub const ARROW_DOWN: &str = "icons/arrow-down.svg";
+pub const ARROW_UP: &str = "icons/arrow-up.svg";
 pub const SETTINGS: &str = "icons/settings.svg";
 pub const TIMER: &str = "icons/timer.svg";
 // Todo
@@ -238,6 +240,14 @@ const GLYPHS: &[(&str, &[u8])] = &[
     lucide!(
         ARROW_UP_RIGHT,
         r#"<line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/>"#
+    ),
+    lucide!(
+        ARROW_DOWN,
+        r#"<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>"#
+    ),
+    lucide!(
+        ARROW_UP,
+        r#"<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>"#
     ),
     lucide!(
         SETTINGS,

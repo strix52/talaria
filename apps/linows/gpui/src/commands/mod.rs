@@ -10,24 +10,26 @@ mod shell;
 mod speed;
 mod sys;
 
-use gpui::{AnyElement, Context, Div, Entity, SharedString, deferred, div, prelude::*, px, svg};
+use std::sync::Arc;
 
-use crate::shortcuts::{self, Hint};
+use gpui::{AnyElement, Context, Div, Entity, deferred, div, prelude::*, px, svg};
+
+use crate::shortcuts::{self, Hint, HintItem};
 
 use crate::launcher::Launcher;
 use crate::modes::{COMMAND_ENTRIES, CommandEntry, REGULAR_COMMANDS};
 use crate::search::{SearchInput, search_field};
-use crate::theme::{LABEL_LINE_HEIGHT, Theme};
+use crate::theme::{self, LABEL_LINE_HEIGHT, Theme};
 
-const SIDEBAR_W: f32 = 180.0;
-const SIDEBAR_PADDING: f32 = 5.0;
-const SIDEBAR_GAP: f32 = 2.0;
-const SIDEBAR_ROW_PADDING_X: f32 = 8.0;
-const SIDEBAR_ROW_PADDING_Y: f32 = 6.0;
-const SIDEBAR_ROW_GAP: f32 = 8.0;
+const SIDEBAR_W: f32 = 172.0;
+const SIDEBAR_PADDING: f32 = theme::ROW_INSET;
+const SIDEBAR_GAP: f32 = theme::ROW_SPACING;
+const SIDEBAR_ROW_PADDING_X: f32 = theme::ROW_PADDING_X;
+const SIDEBAR_ROW_PADDING_Y: f32 = 8.0;
+const SIDEBAR_ROW_GAP: f32 = theme::SEARCH_GAP;
 const SIDEBAR_ICON_BOX: f32 = 22.0;
-const SIDEBAR_ICON: f32 = 16.0;
-const DIVIDER_MARGIN: f32 = 2.0;
+const SIDEBAR_ICON: f32 = theme::SEARCH_ICON;
+const LIVE_DOT: f32 = 6.0;
 /// The rows' two lines sit tight, as the CSS sets them.
 /// The input bar's inset equals the content inset below it, so a command's
 /// bar and its output share edges.
@@ -54,30 +56,28 @@ const BUBBLE_PADDING_X: f32 = 12.0;
 const BUBBLE_PADDING_Y: f32 = 9.0;
 const BUBBLE_LINE_HEIGHT: f32 = 1.35;
 
-/// What each panel does on Enter, Tab and Escape, for the footer; the
+/// What each panel does on Enter, Up/Down and Escape, for the footer; the
 /// keys are the catalog's, as bound now.
-fn hint(id: &str) -> SharedString {
+fn hint(id: &str) -> Arc<[HintItem]> {
     use shortcuts::Piece::{Id, Key};
+    const SWITCH: shortcuts::Piece = Id(shortcuts::MOVE_ARROWS, "Switch");
     const BACK: shortcuts::Piece = Id(shortcuts::COMMAND_BACK, "Back");
     static SPEED: Hint = Hint::new(&[
         Id(shortcuts::SPEED_RERUN, "Rerun"),
-        Id(shortcuts::SPEED_COPY, "Copy summary"),
-        Id(shortcuts::SPEED_RESULT, "Open result"),
+        Id(shortcuts::SPEED_COPY, "Copy"),
+        Id(shortcuts::SPEED_RESULT, "Result"),
+        SWITCH,
         BACK,
     ]);
-    static SYS: Hint = Hint::new(&[BACK]);
+    static SYS: Hint = Hint::new(&[SWITCH, BACK]);
     static NOTE: Hint = Hint::new(&[
         Key("Ctrl+T", "New"),
         Key("Ctrl+1–5", "Switch"),
         Key("Ctrl+Delete", "Delete note"),
         BACK,
     ]);
-    static CALC: Hint = Hint::new(&[
-        Id(shortcuts::CALC_EVALUATE, "Evaluate"),
-        Key("Tab", "Select"),
-        BACK,
-    ]);
-    static SHELL: Hint = Hint::new(&[Key("Enter", "Run"), Key("Tab", "Select"), BACK]);
+    static CALC: Hint = Hint::new(&[Id(shortcuts::CALC_EVALUATE, "Evaluate"), SWITCH, BACK]);
+    static SHELL: Hint = Hint::new(&[Key("Enter", "Run"), SWITCH, BACK]);
     match id {
         speed::ID => &SPEED,
         sys::ID => &SYS,
@@ -85,7 +85,7 @@ fn hint(id: &str) -> SharedString {
         calc::ID => &CALC,
         _ => &SHELL,
     }
-    .text()
+    .items()
 }
 
 /// What the screen did with a key.
@@ -160,7 +160,7 @@ impl Commands {
         self.last_regular
     }
 
-    pub fn hint(&self) -> SharedString {
+    pub fn hint(&self) -> Arc<[HintItem]> {
         hint(self.entry().id)
     }
 
@@ -184,15 +184,15 @@ impl Commands {
         self.enter_panel(cx);
     }
 
-    /// The screen closed, or the panel changed: what runs only while a
-    /// panel is up stops.
+    /// The screen closed, or the panel changed: clear transient panel state
+    /// while letting a running speed test finish in the background.
     pub fn exit(&mut self, cx: &mut Context<Launcher>) -> bool {
         self.speed.leave();
         !self.note_active() || self.note.leave(cx)
     }
 
-    /// A row's field open for typing, which the launcher's keys edit.
-    /// Tab, Shift+Tab, Ctrl+digit, a sidebar click.
+    /// Switch to another regular command: Up/Down, Tab/Shift+Tab, Ctrl+digit,
+    /// or a sidebar click.
     fn switch_to(&mut self, index: usize, cx: &mut Context<Launcher>) {
         if index == self.active || index >= REGULAR_COMMANDS.len() {
             return;
@@ -202,6 +202,11 @@ impl Commands {
         self.last_regular = index;
         self.input.update(cx, |input, cx| input.clear(cx));
         self.enter_panel(cx);
+    }
+
+    fn step(&mut self, delta: isize, cx: &mut Context<Launcher>) {
+        let next = step_index(self.active, delta, REGULAR_COMMANDS.len());
+        self.switch_to(next, cx);
     }
 
     fn enter_panel(&mut self, cx: &mut Context<Launcher>) {
@@ -236,15 +241,17 @@ impl Commands {
         }
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
+        let plain = !ctrl && !shift && !ks.modifiers.alt && !ks.modifiers.platform;
         let key = ks.key.as_str();
         if key == "escape" {
             return KeyOutcome::Exit;
         }
+        if plain && matches!(key, "up" | "down") {
+            self.step(if key == "up" { -1 } else { 1 }, cx);
+            return KeyOutcome::Consumed;
+        }
         if key == "tab" {
-            let count = REGULAR_COMMANDS.len() as isize;
-            let delta = if shift { -1 } else { 1 };
-            let next = (self.active as isize + delta).rem_euclid(count) as usize;
-            self.switch_to(next, cx);
+            self.step(if shift { -1 } else { 1 }, cx);
             return KeyOutcome::Consumed;
         }
         if ctrl
@@ -277,6 +284,8 @@ impl Commands {
         if self.note_active() {
             return note::panel(self, th, cx);
         }
+        let speed_running = self.speed.is_running(cx);
+        let hover_fill = theme::veil(th.selection_fill, th.selection_fill.alpha * 0.55);
         let sidebar = div()
             .w(px(SIDEBAR_W))
             .flex_shrink_0()
@@ -286,13 +295,15 @@ impl Commands {
             .gap(px(SIDEBAR_GAP))
             .children(REGULAR_COMMANDS.iter().enumerate().map(|(i, entry)| {
                 let active = i == self.active;
+                let running_dot = entry.id == speed::ID && speed_running;
                 div()
                     .id(("cmd", i))
+                    .relative()
                     .px(px(SIDEBAR_ROW_PADDING_X))
                     .py(px(SIDEBAR_ROW_PADDING_Y))
-                    .rounded(px(th.chip_radius()))
+                    .rounded(px(th.control_radius()))
                     .when(active, |el| el.bg(th.selection_fill))
-                    .hover(|s| s.bg(th.selection_fill))
+                    .when(!active, |el| el.hover(move |s| s.bg(hover_fill)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| this.commands.switch_to(i, cx)))
                     .on_hover(cx.listener(move |this, hovered, _, cx| {
@@ -304,7 +315,24 @@ impl Commands {
                         }
                         cx.notify();
                     }))
-                    .relative()
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .w(px(theme::SELECTION_BAR_W))
+                                        .h(px(theme::SELECTION_BAR_H))
+                                        .rounded(px(theme::SELECTION_BAR_W / 2.0))
+                                        .bg(th.selection_mark),
+                                ),
+                        )
+                    })
                     .when(self.hovered == Some(i), |el| {
                         el.child(bubble(entry.detail, th))
                     })
@@ -322,11 +350,12 @@ impl Commands {
                                 svg()
                                     .path(entry.glyph)
                                     .size(px(SIDEBAR_ICON))
-                                    .text_color(th.accent),
+                                    .text_color(if active { th.accent } else { th.text_muted }),
                             ),
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
@@ -335,28 +364,39 @@ impl Commands {
                                 div()
                                     .text_size(px(th.font_size - 1.0))
                                     .line_height(px((th.font_size - 1.0) * LABEL_LINE_HEIGHT))
+                                    .text_color(if active { th.text } else { th.text_secondary })
+                                    .whitespace_nowrap()
                                     .child(crate::modes::command_label(entry.id)),
                             )
                             .child(
                                 div()
                                     .text_size(px(th.font_size - 2.0))
                                     .line_height(px((th.font_size - 2.0) * LABEL_LINE_HEIGHT))
-                                    .text_color(th.text_secondary)
+                                    .text_color(if active {
+                                        th.text_secondary
+                                    } else {
+                                        th.text_muted
+                                    })
                                     .truncate()
                                     .child(entry.detail),
                             ),
                     )
+                    .when(running_dot, |el| {
+                        el.child(
+                            div()
+                                .size(px(LIVE_DOT))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(th.accent),
+                        )
+                    })
             }));
-        let divider = div()
-            .w(px(1.0))
-            .flex_shrink_0()
-            .my(px(DIVIDER_MARGIN))
-            .bg(th.border);
+        let divider = div().w(px(1.0)).flex_shrink_0().bg(th.border);
         let panel: AnyElement = match self.entry().id {
             shell::ID => shell::panel(self, th).into_any_element(),
             calc::ID => calc::panel(self, th).into_any_element(),
             sys::ID => sys::panel(self, th).into_any_element(),
-            speed::ID => speed::panel(self, th).into_any_element(),
+            speed::ID => speed::panel(self, th, cx).into_any_element(),
             _ => self.pending_panel(th).into_any_element(),
         };
         div()
@@ -492,6 +532,15 @@ fn bubble(text: &'static str, th: &Theme) -> impl IntoElement {
     )
 }
 
+fn step_index(current: usize, delta: isize, count: usize) -> usize {
+    (current as isize + delta).rem_euclid(count as isize) as usize
+}
+
+/// Stop background command workers when the process exits.
+pub fn shutdown(cx: &mut gpui::App) {
+    speed::shutdown(cx);
+}
+
 /// `:cmd <args>`: the inline trigger. Bare `:calc` keeps the menu open; only
 /// whitespace after a known id flips into its panel.
 pub fn inline_command(query: &str) -> Option<(usize, &str)> {
@@ -529,9 +578,27 @@ mod tests {
 
     #[test]
     fn every_command_has_a_hint() {
+        let has_key = |id: &str, wanted: &str| {
+            hint(id)
+                .iter()
+                .any(|item| matches!(item, HintItem::Action { key, .. } if key.as_ref() == wanted))
+        };
         for entry in COMMAND_ENTRIES.iter().filter(|entry| entry.power.is_none()) {
-            assert!(hint(entry.id).contains("Esc"));
+            assert!(has_key(entry.id, "Esc"), "{}", entry.id);
         }
+        for entry in REGULAR_COMMANDS {
+            assert!(has_key(entry.id, "Up / Down"), "{}", entry.id);
+        }
+    }
+
+    #[test]
+    fn sidebar_stepping_wraps_around() {
+        let count = REGULAR_COMMANDS.len();
+        assert_eq!(step_index(0, 1, count), 1);
+        assert_eq!(step_index(0, -1, count), count - 1);
+        assert_eq!(step_index(count - 1, 1, count), 0);
+        assert_eq!(step_index(1, 1, count), 2);
+        assert_eq!(step_index(1, -1, count), 0);
     }
 
     #[test]

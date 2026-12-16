@@ -1,12 +1,14 @@
 //! Ctrl+H: the catalog by topic in the command screen's frame. The macOS
 //! `LauncherHelpScreenView`.
 
+use std::sync::Arc;
+
 use gpui::prelude::*;
-use gpui::{Context, Div, FocusHandle, ScrollHandle, SharedString, div, px};
+use gpui::{Context, Div, FocusHandle, ScrollHandle, div, px};
 
 use crate::commands::KeyOutcome;
 use crate::launcher::Launcher;
-use crate::shortcuts::{self, Hint, Piece, Topic};
+use crate::shortcuts::{self, Hint, HintItem, Piece, Topic};
 use crate::theme::Theme;
 use crate::update::Update;
 
@@ -54,8 +56,8 @@ impl Help {
         self.scroll.set_offset(Default::default());
     }
 
-    pub fn hint(&self) -> SharedString {
-        HINT.text()
+    pub fn hint(&self) -> Arc<[HintItem]> {
+        HINT.items()
     }
 
     pub fn focus_handle(&self) -> FocusHandle {

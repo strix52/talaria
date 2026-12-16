@@ -11,7 +11,6 @@ mod bg;
 mod bgimage;
 mod bindings;
 mod blocks;
-mod blur;
 mod clipwrite;
 mod commands;
 mod config_list;
@@ -564,6 +563,7 @@ fn apply(command: Command, cx: &mut App) {
             {
                 return;
             }
+            commands::shutdown(cx);
             // They lead their own session and would outlive the shell.
             linows_backend::connectors::stop();
             cx.quit()

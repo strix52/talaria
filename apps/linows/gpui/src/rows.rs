@@ -22,6 +22,20 @@ pub enum Open {
     Prefix(String),
     /// A `:` menu row: the command screen it names.
     Command(String),
+    /// Talaria's Settings screen.
+    Settings,
+}
+
+impl Open {
+    /// The primary action verb shown in the search action bar for Enter.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Open::Path { .. } | Open::Url(_) | Open::Settings => "Open",
+            Open::Calc { .. } => "Copy",
+            Open::Prefix(_) => "Pick",
+            Open::Command(_) => "Run",
+        }
+    }
 }
 
 /// Where the row's picture comes from.
@@ -242,6 +256,20 @@ impl Row {
         }
     }
 
+    pub fn settings() -> Self {
+        let mut row = Self::command_hint(
+            crate::shortcuts::SETTINGS,
+            "",
+            crate::glyphs::SETTINGS,
+            i64::MAX,
+        );
+        row.title = "Settings".into();
+        row.kind = "command".into();
+        row.kind_label = "Talaria".into();
+        row.open = Open::Settings;
+        row
+    }
+
     /// A built-in command in the main search list.
     pub fn search_command(entry: &crate::modes::CommandEntry, score: i64) -> Self {
         let mut row = Self::command_hint(entry.id, entry.detail, entry.glyph, score);
@@ -332,7 +360,10 @@ impl Row {
 
     /// Whether side actions apply: a menu row has nothing behind it.
     pub fn is_hint(&self) -> bool {
-        matches!(self.open, Open::Prefix(_) | Open::Command(_))
+        matches!(
+            self.open,
+            Open::Prefix(_) | Open::Command(_) | Open::Settings
+        )
     }
 
     /// "Open <url>": the live classification or a remembered address.
@@ -686,5 +717,14 @@ mod tests {
     fn merge_keeps_local_ahead_on_ties() {
         let out = merge_by_score(vec![row("a", "file", 5)], vec![Row::url("x.com", "", 5)]);
         assert_eq!(out[0].title, "a");
+    }
+
+    #[test]
+    fn open_verbs_match_each_row_action() {
+        assert_eq!(Open::Path { usage: "open_app" }.verb(), "Open");
+        assert_eq!(Open::Url("https://example.com".into()).verb(), "Open");
+        assert_eq!(Open::Calc { raw: "4".into() }.verb(), "Copy");
+        assert_eq!(Open::Prefix("f\"".into()).verb(), "Pick");
+        assert_eq!(Open::Command("calc".into()).verb(), "Run");
     }
 }

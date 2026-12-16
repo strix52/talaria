@@ -5,6 +5,7 @@ use linows_backend::netspeed::{Event, Phase, Reading};
 
 const SAMPLE_LIMIT: usize = 120;
 const UNKNOWN: &str = "?";
+pub const DASH: &str = "\u{2014}";
 
 #[derive(Default)]
 pub enum Status {
@@ -18,12 +19,33 @@ pub enum Status {
 impl Status {
     pub fn label(&self) -> String {
         match self {
-            Self::Starting => "Starting…".into(),
-            Self::Measuring(Phase::Ping, _) => "Measuring latency…".into(),
+            Self::Starting => "Starting\u{2026}".into(),
+            Self::Measuring(Phase::Ping, _) => "Measuring latency\u{2026}".into(),
             Self::Measuring(Phase::Download, progress) => phase_label("Downloading", *progress),
             Self::Measuring(Phase::Upload, progress) => phase_label("Uploading", *progress),
             Self::Finished => "Finished".into(),
             Self::Failed(_) => "Failed".into(),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Starting | Self::Measuring(_, _))
+    }
+
+    /// Overall progress across Ping -> Download -> Upload -> Finished in `0.0..=1.0`.
+    pub fn overall_progress(&self) -> f32 {
+        match self {
+            Self::Starting => 0.03125,
+            Self::Measuring(Phase::Ping, progress) => {
+                0.0625 + 0.0625 * progress.map_or(0.5, |p| p.clamp(0.0, 1.0) as f32)
+            }
+            Self::Measuring(Phase::Download, progress) => {
+                0.125 + 0.4375 * progress.map_or(0.5, |p| p.clamp(0.0, 1.0) as f32)
+            }
+            Self::Measuring(Phase::Upload, progress) => {
+                0.5625 + 0.4375 * progress.map_or(0.5, |p| p.clamp(0.0, 1.0) as f32)
+            }
+            Self::Finished | Self::Failed(_) => 1.0,
         }
     }
 }
@@ -123,6 +145,27 @@ pub fn rate_parts(bytes_per_second: Option<f64>) -> (String, &'static str) {
     }
 }
 
+/// Display-ready rate parts using an em-dash placeholder before data lands.
+pub fn display_rate_parts(bytes_per_second: Option<f64>) -> (String, &'static str) {
+    match bytes_per_second.map(mbps) {
+        Some(mbps) if mbps >= 2000.0 => (format!("{:.3}", mbps / 1000.0), "Gbps"),
+        Some(mbps) => (format!("{mbps:.2}"), "Mbps"),
+        None => (DASH.into(), "Mbps"),
+    }
+}
+
+pub fn display_ms(value: Option<f64>) -> String {
+    value.map_or_else(|| DASH.into(), |ms| format!("{ms:.1} ms"))
+}
+
+pub fn display_packet_loss(value: Option<f64>) -> String {
+    value.map_or_else(|| DASH.into(), |loss| format!("{loss:.1}%"))
+}
+
+pub fn display_known(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
 pub fn rate(bytes_per_second: Option<f64>) -> String {
     let (value, unit) = rate_parts(bytes_per_second);
     if unit.is_empty() {
@@ -193,5 +236,39 @@ mod tests {
             ..reading
         };
         assert!(qualities(&no_upload, ACTIVITIES[0].1).next().is_none());
+    }
+
+    #[test]
+    fn overall_progress_advances_monotonically_across_phases() {
+        let stages = [
+            Status::Starting,
+            Status::Measuring(Phase::Ping, Some(0.0)),
+            Status::Measuring(Phase::Ping, Some(1.0)),
+            Status::Measuring(Phase::Download, Some(0.0)),
+            Status::Measuring(Phase::Download, Some(0.5)),
+            Status::Measuring(Phase::Download, Some(1.0)),
+            Status::Measuring(Phase::Upload, Some(0.0)),
+            Status::Measuring(Phase::Upload, Some(0.5)),
+            Status::Measuring(Phase::Upload, Some(1.0)),
+            Status::Finished,
+        ];
+        for pair in stages.windows(2) {
+            assert!(pair[0].overall_progress() <= pair[1].overall_progress());
+        }
+        assert!(Status::Starting.is_running());
+        assert!(Status::Measuring(Phase::Download, Some(0.5)).is_running());
+        assert!(!Status::Finished.is_running());
+        assert!(!Status::Failed("err".into()).is_running());
+    }
+
+    #[test]
+    fn display_helpers_use_dash_when_missing() {
+        assert_eq!(display_ms(None), DASH);
+        assert_eq!(display_ms(Some(11.44)), "11.4 ms");
+        assert_eq!(display_packet_loss(None), DASH);
+        assert_eq!(display_packet_loss(Some(0.0)), "0.0%");
+        assert_eq!(display_rate_parts(None), (DASH.into(), "Mbps"));
+        assert_eq!(display_known(Some("  ")), None);
+        assert_eq!(display_known(Some("Airtel")), Some("Airtel"));
     }
 }

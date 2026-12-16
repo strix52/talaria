@@ -2,16 +2,16 @@
 
 ## Search and launch
 
-- Search apps, files, and folders together. Use `a"`, `f"`, or `d"` to scope
-  the query, `r"` for regex, and `rc"` for recent files and folders.
+- Search apps and commands first, with up to three matching files from Desktop and Downloads.
+  Use `:files <name>` to search every indexed file.
+- Use `a"`, `f"`, or `d"` to scope the query, `r"` for regex, and `rc"` for recent files and folders.
 - Ranking uses text matches, recency, and the results you choose for each
   query.
 - Open a result, copy its path, paste it into the previous app, reveal it in
   a file manager, or move it to the Trash.
 - Launch a new instance of an app with **Ctrl+N**. Use **Ctrl+K** to see
   actions for the current selection.
-- Evaluate arithmetic in search or open the calculator panel. Run the
-  network speed test from command mode.
+- Evaluate arithmetic in search or open the calculator panel. Type `speed` to open the live speed test dashboard.
 
 ## Notes
 
@@ -38,8 +38,8 @@
 
 ## Settings
 
-- **Alt+Space** toggles the launcher. Configure shortcuts, start at login,
-  and themes in Settings.
+- **Alt+Space** toggles the launcher. Type `settings` or press **Ctrl+,** to
+  manage shortcuts, startup, themes and the optional background image.
 - On Windows, the launcher hides when another app takes the foreground.
 - For the config, SQLite index, and import behavior, see the
   [data directory](../README.md#data).

@@ -319,6 +319,16 @@ impl Bindings {
         })
     }
 
+    /// The first chord the row answers to; None for a row with no binding.
+    pub fn primary_display(&self, id: &str) -> Option<String> {
+        let i = Self::index(id)?;
+        let first = self.bound[i].first()?.display.as_str();
+        Some(match first.rfind(CHORD_JOIN) {
+            Some(join) if id == APPS_FOCUS => format!("{}{DIGIT_SPAN}", &first[..=join]),
+            _ => first.to_string(),
+        })
+    }
+
     pub fn specs(&self, id: &str) -> Vec<&str> {
         Self::index(id).map_or_else(Vec::new, |i| {
             self.bound[i].iter().map(|b| b.spec.as_str()).collect()
@@ -487,9 +497,12 @@ mod tests {
         assert!(!b.matches(COPY, &ks("ctrl-c")));
         assert!(!b.is_default(COPY));
         assert_eq!(b.display(COPY).as_deref(), Some("Ctrl+Shift+C / Alt+C"));
+        assert_eq!(b.primary_display(COPY).as_deref(), Some("Ctrl+Shift+C"));
+        assert_eq!(b.primary_display(ACTIONS).as_deref(), Some("Ctrl+K"));
         assert!(b.matches(TRASH, &ks("ctrl-d")));
         assert!(b.is_default(TRASH));
         assert_eq!(b.display("nothing.here"), None);
+        assert_eq!(b.primary_display("nothing.here"), None);
     }
 
     #[test]

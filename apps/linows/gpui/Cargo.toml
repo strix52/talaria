@@ -40,33 +40,11 @@ embed-resource = "3.0"
 [target.'cfg(windows)'.dependencies]
 # Same version gpui_ce_windows pins, so features unify into one build.
 windows = { version = "0.62", features = [
-    "Foundation",
-    "Graphics_DirectX",
-    "Graphics_Effects",
-    "System",
-    "UI_Composition",
-    "UI_Composition_Desktop",
     "UI_ViewManagement",
-    "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_System_Console",
-    "Win32_System_WinRT",
-    "Win32_System_WinRT_Composition",
-    "Win32_System_WinRT_Graphics_Direct2D",
-    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# `#[implement]` in the Acrylic effect names this crate by its own path.
-windows-core = "0.62"
-# The build `windows` already links; it does not re-export the vector types
-# the composition calls take.
-windows-numerics = "0.3"
 # The launcher toggle on Windows.
 global-hotkey = "0.10"

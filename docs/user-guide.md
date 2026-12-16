@@ -4,6 +4,9 @@ Press **Alt+Space** to open Talaria. Type part of an app, file, or folder name.
 Use `a"` for apps, `f"` for files, and `d"` for folders. Press **Enter** to open
 the selected result or **Esc** to hide the launcher.
 
+Regular search puts apps and commands first and shows up to three matching
+files from Desktop and Downloads. Use `:files <name>` to search every indexed file.
+
 | Key | Action |
 | --- | --- |
 | Ctrl+N | Launch a new instance of the selected app |
@@ -15,8 +18,8 @@ the selected result or **Esc** to hide the launcher.
 | Ctrl+Shift+; | Reload config and sources |
 
 Type an arithmetic expression such as `sqrt(16)` to use the calculator.
-Press **Enter** to copy the answer. Type `:speed` to run the speed test from
-the launcher.
+Press **Enter** to copy the answer. Type `speed` or `:speed` and press **Enter** to run the speed test.
+The dashboard shows live download, upload, ping and jitter. Use <kbd>Ctrl</kbd>+<kbd>C</kbd> to copy a finished result.
 
 ## Notes
 
@@ -58,8 +61,12 @@ confirm. Press **Esc** or **N** to cancel.
 
 ## Settings
 
-The launcher can start at login. On Windows it hides when another app takes
-the foreground. Open Settings to manage shortcuts, appearance, and sources. The launcher uses a compact search window.
+Type `settings` and press **Enter**, or press **Ctrl+,**. Settings manages
+shortcuts, appearance, sources and startup. The launcher hides when another app takes the foreground.
+
+In **Appearance**, select **System** to follow Windows light and dark mode.
+To add a background image, open **Advanced** and select **Choose Background Image**.
+The image tint controls appear in **Appearance** after you choose an image.
 
 See the [data directory](../README.md#data) and the
 [user sources guide](user-sources.md).

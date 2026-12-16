@@ -1,6 +1,9 @@
-//! The confirm bar: one question over the bottom edge, answered with Y or N
-//! (Enter and Escape too), or the two buttons. While it is up it owns the
-//! keys. Used by the destructive chords: emptying the trash, hiding an app.
+//! The confirm bar: one question over the bottom edge, answered with Y or N,
+//! Escape, the two buttons, or Enter on the focused one (arrows and Tab move
+//! the focus). While it is up it owns the keys, over any screen. Every
+//! question Talaria asks goes through it: power commands, emptying the trash,
+//! hiding an app, a fresh config, deleting a note, and the Ctrl+K actions
+//! and connector plans that ask first. Focus starts on No.
 
 use gpui::{Animation, AnimationExt, Context, div, prelude::*, px, svg};
 
@@ -15,7 +18,8 @@ const ICON: f32 = 26.0;
 const BUTTON_GAP: f32 = 6.0;
 const BUTTON_PADDING_X: f32 = 16.0;
 const BUTTON_PADDING_Y: f32 = 6.0;
-const BORDER_MIX: f32 = 0.85;
+/// The focus ring round the button Enter presses.
+const RING: f32 = 1.5;
 pub const YES_LABEL: &str = "Y / Yes";
 pub const NO_LABEL: &str = "N / No";
 /// The question when an action asks for one without wording it.
@@ -34,23 +38,33 @@ pub struct Confirm {
 impl Confirm {
     /// The bar as a card at the bottom of the window, rising in; `seq`
     /// keys the entrance to this asking.
-    pub fn render(&self, seq: u64, th: &Theme, cx: &mut Context<Launcher>) -> impl IntoElement {
+    pub fn render(
+        &self,
+        seq: u64,
+        yes_focused: bool,
+        th: &Theme,
+        cx: &mut Context<Launcher>,
+    ) -> impl IntoElement {
         let button = |id: &'static str, label: &'static str, yes: bool| {
+            let focused = yes == yes_focused;
             div()
                 .id(id)
                 .px(px(BUTTON_PADDING_X))
                 .py(px(BUTTON_PADDING_Y))
-                .rounded_full()
+                .rounded(px(th.chip_radius()))
                 .text_size(px(th.font_size - 1.0))
                 .cursor_pointer()
+                .border(px(RING))
+                .text_color(if yes { th.danger } else { th.text })
                 .map(|el| {
-                    if yes {
-                        el.bg(th.danger).text_color(th.on_accent)
+                    if focused {
+                        el.bg(th.selection_fill).border_color(th.accent)
                     } else {
-                        el.bg(th.control_fill).text_color(th.text)
+                        el.bg(th.control_fill)
+                            .border_color(gpui::transparent_black())
                     }
                 })
-                .hover(|s| s.opacity(0.85))
+                .hover(|s| s.bg(th.selection_fill))
                 .on_click(cx.listener(move |this, _, _, cx| this.settle_confirm(yes, cx)))
                 .child(label)
         };
@@ -62,9 +76,10 @@ impl Confirm {
             .px(px(PADDING_X))
             .py(px(PADDING_Y))
             .rounded(px(th.control_radius()))
-            .bg(th.card_face())
-            .border(px(1.0))
-            .border_color(theme::mix(th.danger, th.border, BORDER_MIX))
+            // Solid: the bar sits over the footer, which must not show through.
+            .bg(theme::over(th.card_face(), opaque(th.tint)))
+            .border(px(th.border_thickness))
+            .border_color(th.border)
             .shadow(th.card_shadow())
             .flex()
             .items_center()
@@ -107,5 +122,13 @@ impl Confirm {
                     )))
                 },
             )
+    }
+}
+
+/// The colour at full alpha.
+fn opaque(color: gpui::Rgba) -> gpui::Rgba {
+    gpui::Rgba {
+        alpha: 1.0,
+        ..color
     }
 }

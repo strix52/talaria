@@ -7,7 +7,7 @@
 
 <p align="center">
   <b>Press <kbd>Alt</kbd>+<kbd>Space</kbd>, type a few letters, hit <kbd>Enter</kbd>.</b><br>
-  A keyboard launcher for Windows that finds apps, files and folders, and runs a handful of commands. Nothing else.
+  A keyboard launcher for Windows. Open apps, find files, take notes, and test your connection.
 </p>
 
 <p align="center">
@@ -27,24 +27,15 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo/talaria-demo.gif" alt="Talaria: searching for invoice, typing 48*12.5 to get 600, adding a line to a note, then running a speed test (sped up)" width="720">
+  <img src="assets/demo/talaria-demo.gif" alt="Talaria finds an invoice, opens its Actions menu, calculates 48 × 12.5, edits a note, and runs a speed test." width="720">
+  <br><sub>The speed test is sped up and connection details are hidden.</sub>
 </p>
-
-## Why Talaria
-
-Most launchers grow into dashboards: weather, music, clipboard history, AI chat, widgets.
-Talaria goes the other way. It does search and a few commands, and it opens instantly.
-
-- **Fast.** Native Rust with a GPU-drawn UI. No Electron, no web view.
-- **Keyboard first.** Every action has a key. The mouse is optional.
-- **Learns from you.** Results you open for a query rank higher the next time you type it.
-- **Commands in search.** Type `speed`, `note` or `shut` and the command shows up next to your apps.
-- **Local.** Your index, history and notes stay on your machine. No account, no telemetry.
 
 ## Install
 
 Download `Talaria_<version>_x64-setup.exe` from the [latest release](https://github.com/strix52/talaria/releases/latest) and run it.
 It installs for your user only, so it needs no admin rights. Windows x64 only.
+The demo shows the current source build. To try changes made after the latest release, [build from source](#build-from-source).
 
 > [!IMPORTANT]
 > The installer is not code-signed yet, so Windows SmartScreen warns about an unknown publisher.
@@ -77,8 +68,13 @@ Talaria starts at login by default. Turn that off in **Settings → Advanced**.
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
 | <kbd>Esc</kbd> | Hide |
 
-Narrow a search with a prefix: `a"` for apps, `f"` for files, `d"` for folders.
-Type math such as `sqrt(16) * 3` and press <kbd>Enter</kbd> to copy the answer.
+Regular search puts apps, shortcuts, settings and commands first. It shows up to three matching files from Desktop and Downloads.
+Type `:files invoice` to search all indexed files. Use `a"` for apps, `f"` for files, or `d"` for folders.
+Results you open for a query rank higher the next time you type it.
+
+Type `sqrt(16) * 3` and press <kbd>Enter</kbd> to copy the answer.
+Type `settings` and press <kbd>Enter</kbd> to open Talaria's settings.
+Choose **System** to follow Windows light and dark mode, or set a background image and adjust its tint.
 
 ## Commands
 
@@ -86,13 +82,13 @@ Type a command's name in search, or start with `:`.
 
 | Command | What it does |
 | --- | --- |
-| `:speed` | Internet speed test with a live dashboard: ping, jitter, download, upload, call and streaming quality |
+| `:speed` | Live ping, jitter, download and upload results, with estimates for calls and streaming |
 | `:note` | Up to five plain-text notes that save as you type |
 | `:calc` | Calculator |
 | `:sys` | System information |
 | `:shell` | Run a shell command |
-| `:lock` `:sleep` `:hibernate` | Lock, sleep or hibernate |
-| `:signout` `:restart` `:shutdown` | Sign out, restart or shut down, after you confirm |
+| `:lock` | Lock the session immediately |
+| `:sleep` `:hibernate` `:signout` `:restart` `:shutdown` | Sleep, hibernate, sign out, restart or shut down after confirmation |
 
 <p align="center">
   <img src="assets/demo/commands.png" alt="The command list after typing a colon" width="49%">
@@ -121,13 +117,10 @@ See the [user sources guide](docs/user-sources.md). Reload with <kbd>Ctrl</kbd>+
 
 </details>
 
-<details>
-<summary><b>Where Talaria keeps its data</b></summary>
+## Data
 
-Everything lives in `%LOCALAPPDATA%\Talaria`: the config file, the search index, your notes and your sources.
+Talaria stores its config, index, history, notes and sources locally in `%LOCALAPPDATA%\Talaria`.
 Delete the folder to reset Talaria.
-
-</details>
 
 ## Build from source
 
@@ -147,8 +140,6 @@ Talaria is early (0.x). Expect rough edges.
 
 - **Windows 10 is untested.** Talaria is built and tested on Windows 11. If you run Windows 10,
   please [open an issue](https://github.com/strix52/talaria/issues/new/choose) and say whether it works.
-- The speed test panel has known layout bugs: long server names overlap the next row, and the
-  details column can cut off. They are cosmetic and will be fixed in a later release.
 
 ## Contributing
 

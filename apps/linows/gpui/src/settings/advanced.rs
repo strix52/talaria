@@ -46,7 +46,6 @@ const QUICK_FILES: Switch = Switch {
 const QUICK_FILES_HINT: &str =
     "Up to 3 from Desktop and Downloads, below apps. :files searches every file";
 const DRIVES_HINT: &str = "Toggle non-system drives to scan them";
-const LOG_HINT: &str = "Error only by default; use Info/Debug for troubleshooting";
 const LAUNCH_HINT: &str = "Start Talaria automatically when you sign in";
 const PATH_HINT: &str = "Run talaria from a terminal; open a new one after enabling";
 
@@ -77,7 +76,6 @@ pub(super) const ADD_TO_PATH: Switch = Switch {
     off: "false",
     default_on: false,
 };
-const COMPOSITOR_BLUR_ID: &str = "settings-frost";
 
 pub(super) static BG_OPACITY: Slider = unit(
     theme::BG_OPACITY_KEY,
@@ -122,15 +120,6 @@ const WEB_SEARCH_ENGINES: &[Option_] = &[
 const WEB_SEARCH_URL_BOX_W: f32 = 320.0;
 const WEB_SEARCH_URL_EXAMPLE: &str = "https://search.brave.com/search?q=%s";
 const WEB_SEARCH_URL_HINT: &str = "%s is the query";
-
-const LOG_LEVEL_KEY: &str = "backend_log_level";
-const LOG_LEVELS: &[Option_] = &[
-    ("error", "Error"),
-    ("warn", "Warn"),
-    ("info", "Info"),
-    ("debug", "Debug"),
-];
-const LOG_LEVEL_DEFAULT: &str = "error";
 
 /// A whole-number box with its bounds; out of range snaps to the edge, a
 /// blank or garbled entry to the default, as the webview's `change` did.
@@ -203,10 +192,8 @@ pub(super) fn keys() -> Vec<&'static str> {
         EXTRA_DIRS.key,
         SKIP_DIRS.key,
         weburl::WEB_SEARCH_ENGINE_KEY,
-        LOG_LEVEL_KEY,
         LAUNCH_AT_LOGIN.key,
         ADD_TO_PATH.key,
-        theme::COMPOSITOR_BLUR_KEY,
     ]
 }
 
@@ -236,10 +223,6 @@ impl Settings {
         BgLayout::ALL.iter().position(|l| *l == layout).unwrap_or(0)
     }
 
-    fn log_level(&self) -> &str {
-        self.get(LOG_LEVEL_KEY).unwrap_or(LOG_LEVEL_DEFAULT)
-    }
-
     /// As written in the file, so a refused hand edit stays visible.
     fn web_search_value(&self) -> &str {
         self.get(weburl::WEB_SEARCH_ENGINE_KEY).unwrap_or_default()
@@ -249,14 +232,6 @@ impl Settings {
         self.field
             .as_ref()
             .filter(|field| matches!(field.kind, FieldKind::WebSearch))
-    }
-
-    /// Set means what it says; unset is the compositor's default.
-    fn compositor_blur_on(&self) -> bool {
-        match self.get(theme::COMPOSITOR_BLUR_KEY) {
-            Some(set) => set != "false",
-            None => theme::compositor_blur_default(),
-        }
     }
 
     pub(super) fn launch_at_login(&self) -> bool {
@@ -347,12 +322,6 @@ impl Settings {
         self.apply(cx);
     }
 
-    fn pick_log_level(&mut self, level: &str, cx: &mut Context<Launcher>) {
-        self.select = None;
-        self.set(LOG_LEVEL_KEY, level);
-        cx.notify();
-    }
-
     fn pick_web_search(&mut self, engine: &str, cx: &mut Context<Launcher>) {
         self.select = None;
         if engine == WEB_SEARCH_CUSTOM {
@@ -398,15 +367,6 @@ impl Settings {
         }
         cx.notify();
         KeyOutcome::Consumed
-    }
-
-    fn flip_compositor_blur(&mut self, cx: &mut Context<Launcher>) {
-        let on = !self.compositor_blur_on();
-        self.set(
-            theme::COMPOSITOR_BLUR_KEY,
-            if on { "true" } else { "false" },
-        );
-        self.apply(cx);
     }
 
     fn open_number_field(&mut self, spec: &'static Number, cx: &mut Context<Launcher>) {
@@ -473,21 +433,6 @@ impl Settings {
             .child(self.dir_rows(&EXTRA_DIRS, th, cx))
             .child(self.dir_rows(&SKIP_DIRS, th, cx))
             .child(controls::divider(th))
-            .child(controls::section("Privacy & Logs", th))
-            .child(
-                controls::row("Backend Log Level", th)
-                    .child(self.select_control(
-                        "settings-log-level",
-                        LOG_LEVELS,
-                        self.log_level(),
-                        LOG_LEVEL_KEY,
-                        Settings::pick_log_level,
-                        th,
-                        cx,
-                    ))
-                    .child(controls::hint(LOG_HINT, th)),
-            )
-            .child(controls::divider(th))
             .child(controls::section("Startup", th))
             .child(
                 self.switch_row(&LAUNCH_AT_LOGIN, th, cx)
@@ -507,11 +452,6 @@ impl Settings {
                     )
                     .child(controls::hint(FRESH_CONFIG_HINT, th)),
             )
-            .when(crate::blur::is_supported(), |el| {
-                el.child(controls::divider(th))
-                    .child(controls::section("Rendering", th))
-                    .child(self.frost_row(th, cx))
-            })
             // About, at the foot of the scroll as on macOS.
             .child(controls::divider(th))
             .child(controls::section("About", th))
@@ -790,28 +730,6 @@ impl Settings {
                     .gap(px(DIR_GAP_X))
                     .children(chips),
             )
-    }
-
-    /// The frost switch with what each side costs, since the tint
-    /// sliders cannot reach a sharp view through while the frost is on.
-    fn frost_row(&self, th: &Theme, cx: &mut Context<Launcher>) -> Div {
-        controls::row("Blur behind window", th)
-            .child(
-                controls::toggle(COMPOSITOR_BLUR_ID, self.compositor_blur_on(), th)
-                    .on_click(cx.listener(|this, _, _, cx| this.settings.flip_compositor_blur(cx))),
-            )
-            .child(controls::hint(self.frost_hint(), th))
-    }
-
-    fn frost_hint(&self) -> &'static str {
-        if !crate::blur::is_supported() {
-            return "Windows can't draw it here; Talaria stays clear glass";
-        }
-        if self.compositor_blur_on() {
-            "Frosted by Windows behind each card; turn off to see through"
-        } else {
-            "Clear glass: the desktop shows sharp behind the tint"
-        }
     }
 }
 

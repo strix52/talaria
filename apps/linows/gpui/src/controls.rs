@@ -3,6 +3,7 @@
 //! and the row and section they sit in. Sizes are the webview's
 //! `settings.css`.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -250,6 +251,8 @@ pub fn select(
     let on_open = Rc::new(on_open);
     let pick = Rc::new(pick);
     let open_click = on_open.clone();
+    let trigger_bounds = Rc::new(Cell::new(None));
+    let measured_trigger = trigger_bounds.clone();
     let button = div()
         .id(id)
         .min_w(px(SELECT_MIN_W))
@@ -265,6 +268,18 @@ pub fn select(
         .justify_between()
         .gap(px(SELECT_GAP))
         .on_click(move |_, window, cx| open_click(&!open, window, cx))
+        .when(open, |el| {
+            el.relative().child(
+                canvas(
+                    move |bounds, _, _| measured_trigger.set(Some(bounds)),
+                    |_, (), _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+        })
         .child(label)
         .child(
             svg()
@@ -285,7 +300,15 @@ pub fn select(
                 .p(px(MENU_PADDING))
                 .flex()
                 .flex_col()
-                .on_mouse_down_out(move |_, window, cx| on_open(&false, window, cx))
+                .on_mouse_down_out(move |event, window, cx| {
+                    // The trigger's click handler owns the toggle, including its mouse-down.
+                    if !trigger_bounds
+                        .get()
+                        .is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        on_open(&false, window, cx);
+                    }
+                })
                 .children(options.iter().enumerate().map(|(i, (value, label))| {
                     let on = *value == active;
                     let pick = pick.clone();
