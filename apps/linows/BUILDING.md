@@ -27,6 +27,19 @@ makensis /DVERSION=0.1.0 /DBINARY=apps\linows\target\release\talaria.exe packagi
 Build without `--release` to get a debug executable. Debug builds use
 `config.dev` and `talaria.dev.db` under the [data directory](../../README.md#data).
 
+## Branch builds on GitHub
+
+The **Build Branch** workflow builds a release `talaria.exe` from any pushed
+branch, tag or commit. It keeps the executable as an Actions artifact for
+7 days and does not publish a release.
+
+```sh
+gh workflow run build-branch.yml --ref main -f ref=my-branch
+gh run download <run-id> --name windows-exe --dir <folder>
+```
+
+The artifact also holds `SHA256SUMS` and the built `COMMIT`.
+
 ## Release packages
 
 Pushing a SemVer tag such as `v0.1.0` runs the Windows release workflow. It attaches the installer and SHA-256 checksums to the tagged
