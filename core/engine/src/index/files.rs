@@ -338,22 +338,6 @@ fn walk_error_path(err: &ignore::Error) -> Option<&Path> {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn a_nested_walk_error_keeps_the_failed_path() {
-    let path = PathBuf::from("root/nested/unreadable");
-    let err = ignore::Error::WithDepth {
-        depth: 2,
-        err: Box::new(ignore::Error::WithPath {
-            path: path.clone(),
-            err: Box::new(ignore::Error::Io(
-                std::io::ErrorKind::PermissionDenied.into(),
-            )),
-        }),
-    };
-    assert_eq!(walk_error_path(&err), Some(path.as_path()));
-}
-
 fn visit_entry(
     entry: &ignore::DirEntry,
     root: &str,
@@ -643,7 +627,7 @@ fn should_exclude_path(path: &str, file_exclude_paths: &[String]) -> bool {
 mod tests {
     use super::{
         FOLDER_BUDGET_FACTOR, FileScope, discover_local_files_and_folders, file_changes,
-        should_exclude_path,
+        should_exclude_path, walk_error_path,
     };
     use crate::config::RuntimeConfig;
     use crate::platform::paths::compile_ignore_matcher;
@@ -1184,5 +1168,20 @@ mod tests {
 
         assert!(matcher.is_match(&*policy.normalize_for_matching("C:/Users/me/Temp/debug.log")));
         assert!(!matcher.is_match(&*policy.normalize_for_matching("C:/Users/me/Temp/debug.txt")));
+    }
+
+    #[test]
+    fn a_nested_walk_error_keeps_the_failed_path() {
+        let path = std::path::PathBuf::from("root/nested/unreadable");
+        let err = ignore::Error::WithDepth {
+            depth: 2,
+            err: Box::new(ignore::Error::WithPath {
+                path: path.clone(),
+                err: Box::new(ignore::Error::Io(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+            }),
+        };
+        assert_eq!(walk_error_path(&err), Some(path.as_path()));
     }
 }

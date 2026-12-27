@@ -199,118 +199,6 @@ fn unescape_chain(segment: &str) -> String {
 /// Escaped by `escape_chain` before anything else, and unescaped last.
 const CHAIN_ESCAPE: char = '%';
 
-#[cfg(test)]
-mod id_tests {
-    use super::CandidateIdKind;
-
-    #[test]
-    fn a_row_id_is_what_a_users_command_sees() {
-        // Handing git the whole candidate id makes it read `src:branches:main`
-        // as rev:path and fail with "invalid object name 'src'".
-        let id = "src:branches:326-bug-battery-on-macos";
-        assert_eq!(CandidateIdKind::source_id_of(id), Some("branches"));
-        assert_eq!(
-            CandidateIdKind::source_row_id_of(id),
-            "326-bug-battery-on-macos"
-        );
-    }
-
-    #[test]
-    fn a_drilled_row_keeps_its_block_and_its_own_id() {
-        let id = CandidateIdKind::source_row_candidate_id(
-            "scripts",
-            &[("projects".into(), "animate".into())],
-            "check:watch",
-        );
-        assert_eq!(id, "src:scripts:|projects/animate|check:watch");
-        assert_eq!(CandidateIdKind::source_id_of(&id), Some("scripts"));
-        assert_eq!(CandidateIdKind::source_row_id_of(&id), "check:watch");
-        assert_eq!(
-            CandidateIdKind::source_ancestors_of(&id),
-            [("projects".to_string(), "animate".to_string())]
-        );
-    }
-
-    #[test]
-    fn the_same_row_under_two_parents_is_two_ids() {
-        let here = CandidateIdKind::source_row_candidate_id(
-            "scripts",
-            &[("projects".into(), "animate".into())],
-            "build",
-        );
-        let there = CandidateIdKind::source_row_candidate_id(
-            "scripts",
-            &[("projects".into(), "look".into())],
-            "build",
-        );
-        assert_ne!(here, there, "ranking is keyed on the ancestor path");
-    }
-
-    #[test]
-    fn a_deeper_chain_reads_outermost_first() {
-        let id = CandidateIdKind::source_row_candidate_id(
-            "pods",
-            &[
-                ("contexts".into(), "prod".into()),
-                ("namespaces".into(), "web".into()),
-            ],
-            "api-7d9",
-        );
-        assert_eq!(id, "src:pods:|contexts/prod;namespaces/web|api-7d9");
-        assert_eq!(CandidateIdKind::source_row_id_of(&id), "api-7d9");
-        assert_eq!(
-            CandidateIdKind::source_ancestors_of(&id),
-            [
-                ("contexts".to_string(), "prod".to_string()),
-                ("namespaces".to_string(), "web".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn a_row_id_carrying_the_chain_characters_survives_the_round_trip() {
-        // Script output is free-form: a branch named `feat/a|b;c` and a host
-        // named `user@host:22` must come back exactly as they went in.
-        for row in ["feat/a|b;c", "user@host:22", "100%", "|leading-mark"] {
-            let drilled = CandidateIdKind::source_row_candidate_id(
-                "child",
-                &[("parent".into(), "a/b|c;d%e".into())],
-                row,
-            );
-            assert_eq!(CandidateIdKind::source_row_id_of(&drilled), row);
-            assert_eq!(
-                CandidateIdKind::source_ancestors_of(&drilled),
-                [("parent".to_string(), "a/b|c;d%e".to_string())]
-            );
-
-            let top = CandidateIdKind::source_row_candidate_id("child", &[], row);
-            assert!(CandidateIdKind::source_ancestors_of(&top).is_empty());
-            assert_eq!(CandidateIdKind::source_row_id_of(&top), row);
-        }
-    }
-
-    #[test]
-    fn a_top_level_id_is_unchanged_and_carries_no_ancestors() {
-        let id = CandidateIdKind::source_row_candidate_id("branches", &[], "main");
-        assert_eq!(id, "src:branches:main");
-        assert!(CandidateIdKind::source_ancestors_of(&id).is_empty());
-        assert!(CandidateIdKind::source_ancestors_of("app:safari").is_empty());
-    }
-
-    #[test]
-    fn a_row_id_containing_colons_keeps_them() {
-        assert_eq!(
-            CandidateIdKind::source_row_id_of("src:hosts:user@host:22"),
-            "user@host:22"
-        );
-    }
-
-    #[test]
-    fn an_unnamespaced_id_passes_through() {
-        assert_eq!(CandidateIdKind::source_row_id_of("main"), "main");
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsageAction {
     Open,
@@ -452,5 +340,117 @@ pub trait Source {
         let (tx, rx) = mpsc::sync_channel(1024);
         self.collect(tx);
         rx.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::CandidateIdKind;
+
+    #[test]
+    fn a_row_id_is_what_a_users_command_sees() {
+        // Handing git the whole candidate id makes it read `src:branches:main`
+        // as rev:path and fail with "invalid object name 'src'".
+        let id = "src:branches:326-bug-battery-on-macos";
+        assert_eq!(CandidateIdKind::source_id_of(id), Some("branches"));
+        assert_eq!(
+            CandidateIdKind::source_row_id_of(id),
+            "326-bug-battery-on-macos"
+        );
+    }
+
+    #[test]
+    fn a_drilled_row_keeps_its_block_and_its_own_id() {
+        let id = CandidateIdKind::source_row_candidate_id(
+            "scripts",
+            &[("projects".into(), "animate".into())],
+            "check:watch",
+        );
+        assert_eq!(id, "src:scripts:|projects/animate|check:watch");
+        assert_eq!(CandidateIdKind::source_id_of(&id), Some("scripts"));
+        assert_eq!(CandidateIdKind::source_row_id_of(&id), "check:watch");
+        assert_eq!(
+            CandidateIdKind::source_ancestors_of(&id),
+            [("projects".to_string(), "animate".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_same_row_under_two_parents_is_two_ids() {
+        let here = CandidateIdKind::source_row_candidate_id(
+            "scripts",
+            &[("projects".into(), "animate".into())],
+            "build",
+        );
+        let there = CandidateIdKind::source_row_candidate_id(
+            "scripts",
+            &[("projects".into(), "look".into())],
+            "build",
+        );
+        assert_ne!(here, there, "ranking is keyed on the ancestor path");
+    }
+
+    #[test]
+    fn a_deeper_chain_reads_outermost_first() {
+        let id = CandidateIdKind::source_row_candidate_id(
+            "pods",
+            &[
+                ("contexts".into(), "prod".into()),
+                ("namespaces".into(), "web".into()),
+            ],
+            "api-7d9",
+        );
+        assert_eq!(id, "src:pods:|contexts/prod;namespaces/web|api-7d9");
+        assert_eq!(CandidateIdKind::source_row_id_of(&id), "api-7d9");
+        assert_eq!(
+            CandidateIdKind::source_ancestors_of(&id),
+            [
+                ("contexts".to_string(), "prod".to_string()),
+                ("namespaces".to_string(), "web".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_row_id_carrying_the_chain_characters_survives_the_round_trip() {
+        // Script output is free-form: a branch named `feat/a|b;c` and a host
+        // named `user@host:22` must come back exactly as they went in.
+        for row in ["feat/a|b;c", "user@host:22", "100%", "|leading-mark"] {
+            let drilled = CandidateIdKind::source_row_candidate_id(
+                "child",
+                &[("parent".into(), "a/b|c;d%e".into())],
+                row,
+            );
+            assert_eq!(CandidateIdKind::source_row_id_of(&drilled), row);
+            assert_eq!(
+                CandidateIdKind::source_ancestors_of(&drilled),
+                [("parent".to_string(), "a/b|c;d%e".to_string())]
+            );
+
+            let top = CandidateIdKind::source_row_candidate_id("child", &[], row);
+            assert!(CandidateIdKind::source_ancestors_of(&top).is_empty());
+            assert_eq!(CandidateIdKind::source_row_id_of(&top), row);
+        }
+    }
+
+    #[test]
+    fn a_top_level_id_is_unchanged_and_carries_no_ancestors() {
+        let id = CandidateIdKind::source_row_candidate_id("branches", &[], "main");
+        assert_eq!(id, "src:branches:main");
+        assert!(CandidateIdKind::source_ancestors_of(&id).is_empty());
+        assert!(CandidateIdKind::source_ancestors_of("app:safari").is_empty());
+    }
+
+    #[test]
+    fn a_row_id_containing_colons_keeps_them() {
+        assert_eq!(
+            CandidateIdKind::source_row_id_of("src:hosts:user@host:22"),
+            "user@host:22"
+        );
+    }
+
+    #[test]
+    fn an_unnamespaced_id_passes_through() {
+        assert_eq!(CandidateIdKind::source_row_id_of("main"), "main");
     }
 }

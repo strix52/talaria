@@ -144,6 +144,23 @@ impl BlurRect {
     }
 }
 
+// --- Drive enumeration ---
+
+#[derive(Serialize)]
+pub struct CandidateDrive {
+    pub letter: String,
+    pub root: String,
+}
+pub fn list_candidate_drives() -> Vec<CandidateDrive> {
+    windows::drives::enumerate_candidates()
+        .into_iter()
+        .map(|d| CandidateDrive {
+            letter: d.letter,
+            root: d.root,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::BlurRect;
@@ -177,21 +194,4 @@ mod tests {
                 .all(|r| r.y >= 0 && r.y + r.height as i32 <= 50)
         );
     }
-}
-
-// --- Drive enumeration ---
-
-#[derive(Serialize)]
-pub struct CandidateDrive {
-    pub letter: String,
-    pub root: String,
-}
-pub fn list_candidate_drives() -> Vec<CandidateDrive> {
-    windows::drives::enumerate_candidates()
-        .into_iter()
-        .map(|d| CandidateDrive {
-            letter: d.letter,
-            root: d.root,
-        })
-        .collect()
 }
