@@ -442,7 +442,7 @@ fn ensure_default_config_file(path: &Path) {
         return;
     }
 
-    let _ = std::fs::write(path, default_config_contents());
+    let _ = replace_file(path, &default_config_contents());
 }
 
 const UPDATE_MARKER: &str = "# Added by look update";
@@ -479,10 +479,26 @@ fn append_missing_default_config_entries(path: &Path) {
 /// Temp file then rename, so a failed write keeps the old config. Like an
 /// in-place write, it follows symlinks, keeps permissions, and skips a file the
 /// user cannot write.
-fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+pub fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let target = std::fs::canonicalize(path)?;
-    std::fs::OpenOptions::new().write(true).open(&target)?;
+    let (target, permissions) = match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let target = std::fs::canonicalize(path)?;
+            let file = std::fs::OpenOptions::new().write(true).open(&target)?;
+            (target, Some(file.metadata()?.permissions()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            (path.to_owned(), None)
+        }
+        Err(err) => return Err(err),
+    };
     let mut temp_name = target.file_name().unwrap_or_default().to_os_string();
     temp_name.push(format!(
         ".{}.{}.{UPDATE_TEMP_SUFFIX}",
@@ -491,10 +507,15 @@ fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
     ));
     let temp = target.with_file_name(temp_name);
 
-    let written = std::fs::write(&temp, contents)
-        .and_then(|()| std::fs::metadata(&target))
-        .and_then(|metadata| std::fs::set_permissions(&temp, metadata.permissions()))
-        .and_then(|()| std::fs::rename(&temp, &target));
+    let mut file = std::fs::File::create_new(&temp)?;
+    let written = file.write_all(contents.as_bytes()).and_then(|()| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()
+    });
+    drop(file);
+    let written = written.and_then(|()| std::fs::rename(&temp, &target));
     if written.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -1833,5 +1854,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn replace_file_creates_and_replaces_atomically_without_leaving_temps() {
+        let dir = std::env::temp_dir().join(format!(
+            "look-config-replace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time should be after epoch")
+                .as_nanos()
+        ));
+        let path = dir.join("nested").join("config");
+
+        replace_file(&path, "first=1\n").expect("create new file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first=1\n");
+
+        replace_file(&path, "second=2\n").expect("replace existing file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second=2\n");
+
+        let names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

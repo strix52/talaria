@@ -20,7 +20,9 @@ instance over its local control endpoint. See the
 
 Use a different `TALARIA_CONTROL_PORT` to run a separate measurement
 instance. `LOOK_PACE_PROBE=1` logs frame and search timings and skips
-global hotkey registration. `LOOK_MOTION_SCALE=8` slows motion.
+global hotkey registration. Its default data directory is
+`%LOCALAPPDATA%\Talaria\measurement`. Set `TALARIA_DATA_DIR` to a new
+directory for each disposable run. `LOOK_MOTION_SCALE=8` slows motion.
 
 The workspace pins a gpui-ce wgpu patch for per-device pipeline caching.
 See the note in [the workspace manifest](../Cargo.toml).

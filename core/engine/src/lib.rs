@@ -82,6 +82,7 @@ struct IndexedCandidate {
     title_search: String,
     subtitle_search: Option<String>,
     path_search: String,
+    walker_path: Option<String>,
     /// Matched but never shown. A source row is found by the block that made it,
     /// and the block's words cannot live in the subtitle, which the row may
     /// have declared for itself.
@@ -472,8 +473,16 @@ impl QueryEngine {
         path: impl AsRef<Path>,
         scope: BootstrapScope,
     ) -> Result<(), StorageError> {
-        let mut store = SqliteStore::open(path)?;
         let runtime_config = RuntimeConfig::load_cached();
+        Self::bootstrap_sqlite_scoped_with_config(path, scope, &runtime_config)
+    }
+
+    fn bootstrap_sqlite_scoped_with_config(
+        path: impl AsRef<Path>,
+        scope: BootstrapScope,
+        runtime_config: &RuntimeConfig,
+    ) -> Result<(), StorageError> {
+        let mut store = SqliteStore::open(path)?;
         let run_started_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|err| StorageError::Data(format!("system time error: {err}")))?
@@ -484,7 +493,7 @@ impl QueryEngine {
         }
 
         let (rx, producer_handle) =
-            index::discover_candidates_stream_scoped(&runtime_config, scope).into_parts();
+            index::discover_candidates_stream_scoped(runtime_config, scope).into_parts();
         let mut seen = HashSet::new();
         let mut chunk = Vec::with_capacity(INDEX_UPSERT_CHUNK_SIZE);
         let mut discovered_count = 0usize;
@@ -504,8 +513,20 @@ impl QueryEngine {
             store.upsert_candidates_indexed(&chunk, Some(run_started_at))?;
         }
 
-        if let Err(err) = producer_handle.join() {
-            eprintln!("look index: producer worker panicked: {err:?}");
+        let incomplete_roots =
+            index::finish_discovery(producer_handle).map_err(StorageError::Data)?;
+        if !incomplete_roots.is_empty() {
+            let preserve = WalkerRemovals::from_changes(&FileChanges {
+                gone: incomplete_roots,
+                ..FileChanges::default()
+            });
+            seen.extend(
+                store
+                    .load_candidates(None)?
+                    .into_iter()
+                    .map(|candidate| candidate.id)
+                    .filter(|id| preserve.contains(id)),
+            );
         }
 
         // Stale-row sweep. The `ALL` branch keeps the "discovered something"
@@ -549,33 +570,22 @@ impl QueryEngine {
         path: impl AsRef<Path>,
         changes: &FileChanges,
     ) -> Result<(), StorageError> {
-        let mut store = SqliteStore::open(path)?;
-        if !changes.gone.is_empty() {
-            let gone: Vec<&str> = changes.gone.iter().map(String::as_str).collect();
-            store.delete_rows_at_or_under(
-                &gone,
-                &[CandidateIdKind::PREFIX_FILE, CandidateIdKind::PREFIX_FOLDER],
-            )?;
-        }
-        if !changes.rows.is_empty() {
-            store.upsert_candidates(&changes.rows)?;
-        }
-        Ok(())
+        let removals = WalkerRemovals::from_changes(changes);
+        SqliteStore::open(path)?.apply_candidate_changes(
+            &removals.exact,
+            &removals.subtrees,
+            &changes.rows,
+        )
     }
 
-    /// The same changes in memory, so search has them without reading the
-    /// store again. Only the walk's own rows are touched: a declared row
-    /// whose path went stays its block's to drop.
+    /// Apply the same canonical IDs as the store. Declared rows have their
+    /// own ID namespace and are left alone.
     pub fn apply_file_changes(&mut self, changes: &FileChanges) {
+        let removals = WalkerRemovals::from_changes(changes);
         let mut index = 0;
         while index < self.candidates.len() {
             let candidate = &self.candidates[index].candidate;
-            let gone = search::is_walker_row(candidate)
-                && changes
-                    .gone
-                    .iter()
-                    .any(|path| platform::paths::path_is_same_or_child(&candidate.path, path));
-            if gone {
+            if removals.contains(&candidate.id) {
                 self.remove_candidate(index);
             } else {
                 index += 1;
@@ -600,45 +610,59 @@ impl QueryEngine {
         }
     }
 
-    /// Holds back watcher rows the walk would not have kept. Once the walk
-    /// filled its limit for a kind (files, or folders on their own budget), a
-    /// new row deeper than the deepest one of that kind kept under the same
-    /// root waits for the next walk; under a root the walk kept nothing from,
-    /// every new row waits. A row the index already has is always replaced.
+    /// Update surviving rows in place. A walk decides which rows make the
+    /// cut when a batch changes membership at the limit.
     pub fn trim_to_walk_cut(&self, changes: &mut FileChanges, scope: &FileScope) {
-        let kind_of = |candidate: &Candidate| usize::from(candidate.kind == CandidateKind::Folder);
-        let mut counts = [0_usize; 2];
-        let mut deepest: HashMap<(usize, usize), usize> = HashMap::new();
-        let mut ids = HashSet::new();
+        let kind = |row: &Candidate| usize::from(row.kind == CandidateKind::Folder);
+        let removals = WalkerRemovals::from_changes(changes);
+        let limits = [scope.file_limit, scope.folder_limit];
+        let mut before = [0; 2];
+        let mut after = [0; 2];
+        let mut surviving = HashSet::new();
         for indexed in &self.candidates {
-            let candidate = &indexed.candidate;
-            if !search::is_walker_row(candidate) {
+            let row = &indexed.candidate;
+            if !search::is_walker_row(row) {
                 continue;
             }
-            let kind = kind_of(candidate);
-            counts[kind] += 1;
-            ids.insert(&*candidate.id);
-            if let Some((root, depth)) = scope.place(std::path::Path::new(&*candidate.path)) {
-                let cut = deepest.entry((kind, root)).or_insert(depth);
-                *cut = (*cut).max(depth);
+            before[kind(row)] += 1;
+            if !removals.contains(&row.id) {
+                after[kind(row)] += 1;
+                surviving.insert(&*row.id);
             }
         }
-        let limits = [scope.file_limit, scope.folder_limit];
+
+        // A deletion can free a slot for an entry that the previous walk
+        // could not keep. Reconcile even if this batch contains no new rows.
+        let mut needs_walk = (0..limits.len())
+            .any(|kind| before[kind] >= limits[kind] && after[kind] < before[kind]);
+        let mut kept_ids: HashSet<Box<str>> = HashSet::new();
+        let mut dropped_replacements = Vec::new();
         changes.rows.retain(|row| {
-            let kind = kind_of(row);
-            if ids.contains(&*row.id) {
+            let kind = kind(row);
+            if !kept_ids.insert(row.id.clone()) {
+                return false;
+            }
+            if surviving.contains(&*row.id) {
                 return true;
             }
-            if counts[kind] < limits[kind] {
-                counts[kind] += 1;
-                return true;
+            if after[kind] >= limits[kind] || before[kind] >= limits[kind] {
+                needs_walk = true;
+                let mut row_removals = WalkerRemovals::default();
+                row_removals.add_row(row);
+                if self
+                    .candidates
+                    .iter()
+                    .any(|indexed| row_removals.contains(&indexed.candidate.id))
+                {
+                    dropped_replacements.push(row.path.to_string());
+                }
+                return false;
             }
-            scope
-                .place(std::path::Path::new(&*row.path))
-                .is_some_and(|(root, depth)| {
-                    deepest.get(&(kind, root)).is_some_and(|&cut| depth <= cut)
-                })
+            after[kind] += 1;
+            true
         });
+        changes.gone.extend(dropped_replacements);
+        changes.needs_walk |= needs_walk;
     }
 
     /// Takes out one candidate. The last one moves into its place, so the
@@ -676,6 +700,61 @@ impl QueryEngine {
     }
 }
 
+#[derive(Default)]
+struct WalkerRemovals {
+    exact: HashSet<String>,
+    subtrees: HashSet<String>,
+}
+
+impl WalkerRemovals {
+    const PREFIXES: [&'static str; 2] =
+        [CandidateIdKind::PREFIX_FILE, CandidateIdKind::PREFIX_FOLDER];
+
+    fn from_changes(changes: &FileChanges) -> Self {
+        let mut removals = Self::default();
+        for path in &changes.gone {
+            if path.trim().is_empty() {
+                continue;
+            }
+            let key = platform::paths::candidate_id_path_component(path);
+            let subtree_key = key.trim_end_matches('/');
+            for prefix in Self::PREFIXES {
+                removals.exact.insert(format!("{prefix}{key}"));
+                removals.subtrees.insert(format!("{prefix}{subtree_key}"));
+            }
+        }
+        for row in &changes.rows {
+            removals.add_row(row);
+        }
+        removals
+    }
+
+    fn add_row(&mut self, row: &Candidate) {
+        if row.path.trim().is_empty() {
+            return;
+        }
+        let key = platform::paths::candidate_id_path_component(&row.path);
+        if row.kind == CandidateKind::Folder {
+            self.exact
+                .insert(format!("{}{key}", CandidateIdKind::PREFIX_FILE));
+        } else {
+            let subtree_key = key.trim_end_matches('/');
+            self.exact
+                .insert(format!("{}{key}", CandidateIdKind::PREFIX_FOLDER));
+            for prefix in Self::PREFIXES {
+                self.subtrees.insert(format!("{prefix}{subtree_key}"));
+            }
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.exact.contains(id)
+            || id
+                .match_indices('/')
+                .any(|(at, _)| self.subtrees.contains(&id[..at]))
+    }
+}
+
 impl IndexedCandidate {
     fn new(candidate: Candidate, block_names: &HashMap<&str, &str>) -> Self {
         // Normalize once; reuse for fuzzy/contains/path scoring.
@@ -685,6 +764,8 @@ impl IndexedCandidate {
             .as_ref()
             .map(|subtitle| normalize_for_search(subtitle));
         let path_search = normalize_for_search(&candidate.path);
+        let walker_path =
+            search::is_walker_row(&candidate).then(|| search::comparable_path(&candidate.path));
         // Both the name the user reads and the id they wrote in the file: either
         // is what they will type to reach the block's rows.
         let keywords_search = CandidateIdKind::source_id_of(&candidate.id).map(|block_id| {
@@ -698,6 +779,7 @@ impl IndexedCandidate {
             title_search,
             subtitle_search,
             path_search,
+            walker_path,
             keywords_search,
         }
     }
@@ -788,7 +870,8 @@ mod tests {
             _ => CandidateIdKind::PREFIX_FILE,
         };
         let name = path.rsplit('/').next().unwrap_or(path);
-        Candidate::new(&format!("{prefix}{path}"), kind, name, path)
+        let key = platform::paths::candidate_id_path_component(path);
+        Candidate::new(&format!("{prefix}{key}"), kind, name, path)
     }
 
     fn ids(engine: &QueryEngine) -> Vec<&str> {
@@ -801,9 +884,8 @@ mod tests {
         ids
     }
 
-    /// At the walk's file limit, a watcher row deeper than what the walk kept
-    /// under its root waits for the next walk; a shallow one, a row the index
-    /// has, and a folder (on its own budget) go in.
+    /// At the file limit, only existing rows and rows on the independent
+    /// folder budget are applied before the next walk.
     #[test]
     fn watcher_rows_past_the_walks_cut_wait_for_the_next_walk() {
         let engine = QueryEngine::new(vec![
@@ -829,7 +911,186 @@ mod tests {
         };
         engine.trim_to_walk_cut(&mut changes, &scope);
         let kept: Vec<&str> = changes.rows.iter().map(|row| row.path.as_ref()).collect();
-        assert_eq!(kept, vec!["/r/x/b.txt", "/r/y/c.txt", "/r/x/y/z"]);
+        assert_eq!(kept, vec!["/r/x/b.txt", "/r/x/y/z"]);
+        assert!(changes.needs_walk);
+    }
+
+    #[test]
+    fn deletion_at_the_cap_requests_reconciliation_even_without_new_rows() {
+        let engine = QueryEngine::new(vec![
+            walked(CandidateKind::File, "/r/a.txt"),
+            walked(CandidateKind::File, "/r/b.txt"),
+        ]);
+        let scope = FileScope::new(&config::RuntimeConfig {
+            file_scan_roots: vec!["/r".into()],
+            file_scan_extra_roots: Vec::new(),
+            file_scan_depth: 5,
+            file_scan_limit: 2,
+            ..Default::default()
+        });
+        let mut changes = FileChanges {
+            gone: vec!["/r/a.txt".into()],
+            ..Default::default()
+        };
+        engine.trim_to_walk_cut(&mut changes, &scope);
+        assert!(changes.needs_walk);
+    }
+
+    #[test]
+    fn replacement_dropped_at_the_cap_still_removes_the_replaced_entry() {
+        let mut engine = QueryEngine::new(vec![
+            walked(CandidateKind::File, "/r/a.txt"),
+            walked(CandidateKind::Folder, "/r/item"),
+            walked(CandidateKind::File, "/r/item/old.txt"),
+        ]);
+        let scope = FileScope::new(&config::RuntimeConfig {
+            file_scan_roots: vec!["/r".into()],
+            file_scan_extra_roots: Vec::new(),
+            file_scan_depth: 5,
+            file_scan_limit: 2,
+            ..Default::default()
+        });
+        let mut changes = FileChanges {
+            rows: vec![walked(CandidateKind::File, "/r/item")],
+            ..Default::default()
+        };
+        engine.trim_to_walk_cut(&mut changes, &scope);
+        assert!(changes.rows.is_empty());
+        assert_eq!(changes.gone, vec!["/r/item"]);
+        assert!(changes.needs_walk);
+
+        engine.apply_file_changes(&changes);
+        assert_eq!(ids(&engine), ["file:/r/a.txt"]);
+    }
+
+    #[test]
+    fn batch_crossing_the_cap_keeps_up_to_the_limit_and_requests_a_walk() {
+        let engine = QueryEngine::new(vec![walked(CandidateKind::File, "/r/a.txt")]);
+        let scope = FileScope::new(&config::RuntimeConfig {
+            file_scan_roots: vec!["/r".into()],
+            file_scan_extra_roots: Vec::new(),
+            file_scan_depth: 5,
+            file_scan_limit: 2,
+            ..Default::default()
+        });
+        let mut changes = FileChanges {
+            rows: vec![
+                walked(CandidateKind::File, "/r/b.txt"),
+                walked(CandidateKind::File, "/r/b.txt"),
+                walked(CandidateKind::File, "/r/c.txt"),
+            ],
+            ..Default::default()
+        };
+        engine.trim_to_walk_cut(&mut changes, &scope);
+        let kept: Vec<&str> = changes.rows.iter().map(|row| row.path.as_ref()).collect();
+        assert_eq!(kept, vec!["/r/b.txt"]);
+        assert!(changes.needs_walk);
+    }
+
+    #[test]
+    fn walker_removals_skip_empty_paths_and_handle_posix_root() {
+        let empty = WalkerRemovals::from_changes(&FileChanges {
+            gone: vec!["".into(), "   ".into()],
+            ..Default::default()
+        });
+        assert!(empty.exact.is_empty());
+        assert!(empty.subtrees.is_empty());
+        assert!(!empty.contains("file:/r/a.txt"));
+        assert!(!empty.contains("file:c:/r/a.txt"));
+
+        let posix_root = WalkerRemovals::from_changes(&FileChanges {
+            gone: vec!["/".into()],
+            ..Default::default()
+        });
+        assert!(posix_root.contains("file:/r/a.txt"));
+        assert!(posix_root.contains("folder:/r"));
+        assert!(!posix_root.contains("file:c:/r/a.txt"));
+        assert!(!posix_root.contains("app:/r/a"));
+    }
+
+    #[test]
+    fn incomplete_scan_preserves_unavailable_root_while_pruning_healthy_roots() {
+        let dir = std::env::temp_dir().join(format!(
+            "look-incomplete-root-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let healthy = dir.join("healthy");
+        let missing = healthy.join("offline");
+        let missing_sibling = dir.join("offline2");
+        let excluded_missing = dir.join("excluded-offline");
+        std::fs::create_dir_all(&healthy).expect("create healthy root");
+        std::fs::create_dir_all(&missing_sibling).expect("create sibling root");
+        std::fs::write(healthy.join("kept.txt"), "kept").expect("write kept file");
+
+        let db = dir.join("index.db");
+        let kept_path = healthy.join("kept.txt").to_string_lossy().into_owned();
+        let deleted_healthy = healthy.join("gone.txt").to_string_lossy().into_owned();
+        let offline_file = missing.join("saved.txt").to_string_lossy().into_owned();
+        let offline_folder = missing.join("docs").to_string_lossy().into_owned();
+        let sibling_gone = missing_sibling
+            .join("stale.txt")
+            .to_string_lossy()
+            .into_owned();
+        let excluded_stale = excluded_missing
+            .join("old.txt")
+            .to_string_lossy()
+            .into_owned();
+
+        let mut store = SqliteStore::open(&db).expect("open store");
+        store
+            .upsert_candidates_indexed(
+                &[
+                    Candidate::new("app:keep", CandidateKind::App, "Keep", "/apps/keep"),
+                    walked(CandidateKind::File, &deleted_healthy),
+                    walked(CandidateKind::File, &offline_file),
+                    walked(CandidateKind::Folder, &offline_folder),
+                    walked(CandidateKind::File, &sibling_gone),
+                    walked(CandidateKind::File, &excluded_stale),
+                ],
+                Some(1),
+            )
+            .expect("seed store");
+        drop(store);
+
+        let config = config::RuntimeConfig {
+            file_scan_roots: vec![
+                healthy.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned(),
+                missing_sibling.to_string_lossy().into_owned(),
+            ],
+            file_scan_extra_roots: vec![excluded_missing.to_string_lossy().into_owned()],
+            file_exclude_paths: vec![excluded_missing.to_string_lossy().into_owned()],
+            file_scan_depth: 4,
+            file_scan_limit: 100,
+            ..Default::default()
+        };
+
+        QueryEngine::bootstrap_sqlite_scoped_with_config(&db, BootstrapScope::FILES_ONLY, &config)
+            .expect("scoped bootstrap");
+
+        let engine = QueryEngine::from_sqlite(&db).expect("load store");
+        let mut expected = vec![
+            "app:keep".to_string(),
+            format!(
+                "file:{}",
+                platform::paths::candidate_id_path_component(&kept_path)
+            ),
+            format!(
+                "file:{}",
+                platform::paths::candidate_id_path_component(&offline_file)
+            ),
+            format!(
+                "folder:{}",
+                platform::paths::candidate_id_path_component(&offline_folder)
+            ),
+        ];
+        expected.sort();
+        let actual: Vec<String> = ids(&engine).into_iter().map(str::to_string).collect();
+        assert_eq!(actual, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -850,7 +1111,7 @@ mod tests {
         });
         assert_eq!(
             ids(&engine),
-            ["app:docs", "file:/r/Docs2/report.txt", "file:/r/budget.txt"]
+            ["app:docs", "file:/r/budget.txt", "file:/r/docs2/report.txt"]
         );
         let boosts = engine.pick_boosts("budget", 100);
         let picked: Vec<&str> = boosts
@@ -859,6 +1120,26 @@ mod tests {
             .collect();
         assert_eq!(picked, ["file:/r/budget.txt"]);
         assert_eq!(engine.search("budget", 5)[0].id, "file:/r/budget.txt");
+    }
+
+    #[test]
+    fn a_file_replacing_a_folder_removes_its_previous_children() {
+        let mut engine = QueryEngine::new(vec![
+            walked(CandidateKind::Folder, "/r/item"),
+            walked(CandidateKind::File, "/r/item/old.txt"),
+            walked(CandidateKind::File, "/r/item-next.txt"),
+        ]);
+        engine.apply_file_changes(&FileChanges {
+            rows: vec![walked(CandidateKind::File, "/r/item")],
+            ..FileChanges::default()
+        });
+        assert_eq!(ids(&engine), ["file:/r/item", "file:/r/item-next.txt"]);
+
+        engine.apply_file_changes(&FileChanges {
+            rows: vec![walked(CandidateKind::Folder, "/r/item")],
+            ..FileChanges::default()
+        });
+        assert_eq!(ids(&engine), ["file:/r/item-next.txt", "folder:/r/item"]);
     }
 
     #[test]
@@ -925,6 +1206,47 @@ mod tests {
             .find(|indexed| indexed.candidate.id.as_ref() == "file:/r/plan.txt")
             .expect("plan stays");
         assert_eq!(plan.candidate.use_count, 3);
+
+        // Replacing a folder with a file (and back) removes the stale kind and
+        // any old children in the same SQLite transaction.
+        QueryEngine::store_file_changes(
+            &db,
+            &FileChanges {
+                rows: vec![
+                    walked(CandidateKind::Folder, "/r/swap"),
+                    walked(CandidateKind::File, "/r/swap/child.txt"),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("seed folder swap");
+        QueryEngine::store_file_changes(
+            &db,
+            &FileChanges {
+                rows: vec![walked(CandidateKind::File, "/r/swap")],
+                ..Default::default()
+            },
+        )
+        .expect("replace folder with file");
+        let after_file = QueryEngine::from_sqlite(&db).expect("reload after file replace");
+        assert_eq!(
+            ids(&after_file),
+            ["file:/r/new.txt", "file:/r/plan.txt", "file:/r/swap"]
+        );
+
+        QueryEngine::store_file_changes(
+            &db,
+            &FileChanges {
+                rows: vec![walked(CandidateKind::Folder, "/r/swap")],
+                ..Default::default()
+            },
+        )
+        .expect("replace file with folder");
+        let after_folder = QueryEngine::from_sqlite(&db).expect("reload after folder replace");
+        assert_eq!(
+            ids(&after_folder),
+            ["file:/r/new.txt", "file:/r/plan.txt", "folder:/r/swap"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

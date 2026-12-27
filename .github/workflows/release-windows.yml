@@ -76,9 +76,19 @@ jobs:
         env:
           LOOK_VERSION: ${{ steps.version.outputs.version }}
           TALARIA_RELEASE_REPO: ${{ github.repository }}
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          CARGO_PROFILE_RELEASE_STRIP: none
         run: |
           cargo build --release --locked -p talaria
           test "$(target/release/talaria.exe --version)" = "talaria $LOOK_VERSION"
+
+      - name: Archive matching debugger symbols
+        uses: actions/upload-artifact@v7
+        with:
+          name: talaria-windows-symbols-${{ github.sha }}
+          path: apps/linows/target/release/talaria.pdb
+          if-no-files-found: error
+          retention-days: 90
 
       # windows-latest (windows-2025) no longer ships NSIS, so install it.
       - name: Install NSIS

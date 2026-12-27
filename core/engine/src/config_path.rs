@@ -74,12 +74,12 @@ pub fn resolve(home: &Path) -> ResolvedConfig {
 /// wherever the app was launched from. Ensured like every other answer: an
 /// override into a folder that does not exist yet is a path Talaria cannot write.
 fn overridden() -> Option<PathBuf> {
-    let custom = std::env::var(ENV_CONFIG_PATH).ok()?;
-    let trimmed = custom.trim();
-    if trimmed.is_empty() {
-        return None;
+    if let Ok(custom) = std::env::var(ENV_CONFIG_PATH)
+        && !custom.trim().is_empty()
+    {
+        return Some(ensured(PathBuf::from(custom.trim())));
     }
-    Some(ensured(PathBuf::from(trimmed)))
+    look_sources::overridden_data_dir().map(|dir| ensured(dir.join(CONFIG_NAME)))
 }
 
 /// Resolution against a home directory, ignoring the environment. Split out so
@@ -96,7 +96,7 @@ pub fn resolve_home(home: &Path) -> ResolvedConfig {
 /// is created by hand, so a released build has nothing to move and no business
 /// touching it.
 pub fn resolve_home_variant(home: &Path, dev: bool) -> ResolvedConfig {
-    resolve_in(&look_sources::data_dir(home), home, dev)
+    resolve_in(&look_sources::default_data_dir(home), home, dev)
 }
 
 fn resolve_in(dir: &Path, home: &Path, dev: bool) -> ResolvedConfig {

@@ -45,9 +45,14 @@ fn entry_metadata(entry: &ignore::DirEntry) -> Option<std::fs::Metadata> {
     }
 }
 
-pub fn discover_local_files_and_folders(config: &RuntimeConfig, tx: mpsc::SyncSender<Candidate>) {
+pub fn discover_local_files_and_folders(
+    config: &RuntimeConfig,
+    tx: mpsc::SyncSender<Candidate>,
+) -> Vec<String> {
+    let mut incomplete_roots = Vec::new();
     let mut roots = config.file_scan_roots.clone();
     roots.extend(config.file_scan_extra_roots.iter().cloned());
+    roots.retain(|root| !root.trim().is_empty());
     roots.sort();
     roots.dedup();
     // Desktop and Downloads first: plain search shows files from them, so a
@@ -71,12 +76,16 @@ pub fn discover_local_files_and_folders(config: &RuntimeConfig, tx: mpsc::SyncSe
             files_left,
             folders_left,
         );
+        incomplete_roots.extend(kept.unread_paths);
         files_left -= kept.files.len();
         folders_left -= kept.folders.len();
         for candidate in kept.folders.into_iter().chain(kept.files) {
-            let _ = tx.send(candidate);
+            if tx.send(candidate).is_err() {
+                return incomplete_roots;
+            }
         }
     }
+    incomplete_roots
 }
 
 /// One walked file or folder, ordered shallowest first, then by path.
@@ -152,6 +161,7 @@ impl Shallowest {
 }
 
 struct Kept {
+    unread_paths: Vec<String>,
     files: Vec<Candidate>,
     folders: Vec<Candidate>,
 }
@@ -201,6 +211,7 @@ impl Shared {
 
 /// One root's walk: what it keeps, and how far it has looked.
 struct RootWalk {
+    unread_paths: Mutex<Vec<String>>,
     files: Shared,
     folders: Shared,
     visited: AtomicUsize,
@@ -224,6 +235,15 @@ fn walk_files(
 ) -> Kept {
     if should_exclude_path(path, &config.file_exclude_paths) {
         return Kept {
+            unread_paths: Vec::new(),
+            files: Vec::new(),
+            folders: Vec::new(),
+        };
+    }
+
+    if !Path::new(path).is_dir() {
+        return Kept {
+            unread_paths: vec![path.to_owned()],
             files: Vec::new(),
             folders: Vec::new(),
         };
@@ -275,6 +295,7 @@ fn walk_files(
         });
 
     let walk = RootWalk {
+        unread_paths: Mutex::new(Vec::new()),
         files: Shared::new(files_left),
         folders: Shared::new(folders_left),
         visited: AtomicUsize::new(0),
@@ -283,18 +304,54 @@ fn walk_files(
             .saturating_mul(WALK_CEILING_FACTOR),
     };
     walker.build_parallel().run(|| {
-        Box::new(|entry| {
-            let Ok(entry) = entry else {
-                return WalkState::Continue;
-            };
-            visit_entry(&entry, path, ignored_file_matchers, &walk)
+        Box::new(|entry| match entry {
+            Ok(entry) => visit_entry(&entry, path, ignored_file_matchers, &walk),
+            Err(err) => {
+                let failed_path = walk_error_path(&err).and_then(Path::to_str).unwrap_or(path);
+                walk.unread_paths
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(failed_path.to_owned());
+                WalkState::Continue
+            }
         })
     });
 
     Kept {
+        unread_paths: walk
+            .unread_paths
+            .into_inner()
+            .unwrap_or_else(|err| err.into_inner()),
         files: walk.files.into_sorted(),
         folders: walk.folders.into_sorted(),
     }
+}
+
+fn walk_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            walk_error_path(err)
+        }
+        ignore::Error::Loop { child, .. } => Some(child),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_nested_walk_error_keeps_the_failed_path() {
+    let path = PathBuf::from("root/nested/unreadable");
+    let err = ignore::Error::WithDepth {
+        depth: 2,
+        err: Box::new(ignore::Error::WithPath {
+            path: path.clone(),
+            err: Box::new(ignore::Error::Io(
+                std::io::ErrorKind::PermissionDenied.into(),
+            )),
+        }),
+    };
+    assert_eq!(walk_error_path(&err), Some(path.as_path()));
 }
 
 fn visit_entry(
@@ -409,8 +466,8 @@ impl FileChanges {
 /// it: a build writing thousands of files under `node_modules` or `.git`
 /// must not ask for a walk or a write.
 pub struct FileScope {
-    /// The deepest root first, where roots nest.
-    roots: Vec<String>,
+    /// The deepest root first, where roots nest: (raw root, canonical path).
+    roots: Vec<(String, String)>,
     excluded: Vec<String>,
     skipped: Vec<String>,
     depth: usize,
@@ -422,15 +479,15 @@ pub struct FileScope {
 
 impl FileScope {
     pub fn new(config: &RuntimeConfig) -> Self {
-        let mut roots: Vec<String> = config
+        let mut roots: Vec<(String, String)> = config
             .file_scan_roots
             .iter()
             .chain(&config.file_scan_extra_roots)
             .filter(|root| !root.trim().is_empty())
-            .cloned()
+            .map(|root| (root.clone(), candidate_id_path_component(root)))
             .collect();
-        roots.sort_by_key(|root| std::cmp::Reverse(root.len()));
-        roots.dedup();
+        roots.sort_by(|(_, a), (_, b)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        roots.dedup_by(|(_, a), (_, b)| a == b);
         Self {
             roots,
             excluded: config.file_exclude_paths.clone(),
@@ -448,20 +505,30 @@ impl FileScope {
     /// the scan depth, not excluded. Says nothing about whether it is there.
     pub fn place(&self, path: &Path) -> Option<(usize, usize)> {
         let path_str = path.to_str()?;
-        let (root_index, root, below) = self
-            .roots
-            .iter()
-            .enumerate()
-            .find_map(|(index, root)| Some((index, root, path.strip_prefix(root).ok()?)))?;
-        let depth = below.components().count();
-        let names_listed = below.components().all(|part| {
-            part.as_os_str()
-                .to_str()
-                .is_some_and(|name| !name.starts_with('.') && !should_skip_dir(name, &self.skipped))
-        });
+        let normalized_path = candidate_id_path_component(path_str);
+        let (root_index, root, below) =
+            self.roots
+                .iter()
+                .enumerate()
+                .find_map(|(index, (root, norm_root))| {
+                    let below = if norm_root == "/" {
+                        normalized_path.strip_prefix('/')?
+                    } else {
+                        normalized_path
+                            .strip_prefix(norm_root.as_str())?
+                            .strip_prefix('/')?
+                    };
+                    Some((index, root, below))
+                })?;
+        let mut depth = 0usize;
+        for name in below.split('/').filter(|part| !part.is_empty()) {
+            if name.starts_with('.') || should_skip_dir(name, &self.skipped) {
+                return None;
+            }
+            depth += 1;
+        }
         (depth > 0
             && depth <= self.depth
-            && names_listed
             && !should_exclude_path(root, &self.excluded)
             && !should_exclude_path(path_str, &self.excluded))
         .then_some((root_index, depth))
@@ -485,12 +552,12 @@ pub fn file_changes(scope: &FileScope, paths: &[PathBuf]) -> FileChanges {
     let mut changes = FileChanges::default();
     let mut seen = HashSet::new();
     for path in paths {
-        if !seen.insert(path.as_path()) {
-            continue;
-        }
         let (Some(path_str), Some((_, depth))) = (path.to_str(), scope.place(path)) else {
             continue;
         };
+        if !seen.insert(candidate_id_path_component(path_str)) {
+            continue;
+        }
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -504,7 +571,7 @@ pub fn file_changes(scope: &FileScope, paths: &[PathBuf]) -> FileChanges {
                     modified_unix_s(Some(&metadata)),
                 ));
                 let has_inside = depth < scope.depth
-                    && std::fs::read_dir(path).is_ok_and(|mut inside| inside.next().is_some());
+                    && std::fs::read_dir(path).map_or(true, |mut inside| inside.next().is_some());
                 changes.needs_walk |= has_inside;
             }
             Ok(metadata) if metadata.is_file() => {
@@ -520,7 +587,15 @@ pub fn file_changes(scope: &FileScope, paths: &[PathBuf]) -> FileChanges {
             // A link to nowhere, or something neither file nor folder: the
             // walk lists neither, so a row it once had for the path goes.
             Ok(_) => changes.gone.push(path_str.to_string()),
-            Err(_) => changes.gone.push(path_str.to_string()),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                changes.gone.push(path_str.to_string());
+            }
+            Err(_) => changes.needs_walk = true,
         }
     }
     changes
@@ -592,6 +667,54 @@ mod tests {
         };
         let normalized_path = policy.normalize_for_matching(path);
         matcher.is_match(&*normalized_path)
+    }
+
+    #[test]
+    fn a_missing_root_is_reported_as_incomplete() {
+        let dir = temp_path("missing-root");
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let root = dir.join("missing").to_string_lossy().into_owned();
+        let excluded_missing = dir.join("excluded-missing").to_string_lossy().into_owned();
+        let config = RuntimeConfig {
+            file_scan_roots: vec![root.clone(), "   ".to_string()],
+            file_scan_extra_roots: vec![excluded_missing.clone()],
+            file_exclude_paths: vec![excluded_missing],
+            ..Default::default()
+        };
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        assert_eq!(discover_local_files_and_folders(&config, tx), [root]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_scope_and_changes_match_case_and_separator_variants() {
+        let root = temp_path("case-dedup");
+        std::fs::create_dir_all(&root).expect("create test directory");
+        let file = root.join("Notes.md");
+        std::fs::write(&file, "hello").expect("write file");
+        let root_str = root.to_string_lossy().into_owned();
+        let scope = FileScope::new(&RuntimeConfig {
+            file_scan_roots: vec![root_str.clone()],
+            file_scan_extra_roots: vec![root_str.replace('\\', "/").to_lowercase()],
+            file_scan_depth: 3,
+            ..Default::default()
+        });
+
+        let slash_variant = std::path::PathBuf::from(file.to_string_lossy().replace('\\', "/"));
+        let lower_variant =
+            std::path::PathBuf::from(slash_variant.to_string_lossy().to_lowercase());
+        assert_eq!(scope.place(&file), Some((0, 1)));
+        assert_eq!(scope.place(&slash_variant), Some((0, 1)));
+        assert_eq!(scope.place(&lower_variant), Some((0, 1)));
+        assert_eq!(
+            scope.place(&std::path::PathBuf::from(format!("{root_str}2/a.txt"))),
+            None
+        );
+
+        let changes = file_changes(&scope, &[file, slash_variant, lower_variant]);
+        assert_eq!(changes.rows.len(), 1);
+        assert!(changes.gone.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

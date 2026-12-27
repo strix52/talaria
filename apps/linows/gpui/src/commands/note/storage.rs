@@ -1,12 +1,21 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 
 pub const LIMIT: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NoteId(u8);
 
+impl NoteId {
+    fn slot(self) -> usize {
+        usize::from(self.0 - 1)
+    }
+}
+
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -85,6 +94,236 @@ impl Store {
 
     pub fn delete(&self, id: NoteId) -> io::Result<()> {
         fs::remove_file(self.path(id))
+    }
+}
+
+#[derive(Debug)]
+pub enum SaveOutcome {
+    Saved,
+    Superseded,
+    Error(io::Error),
+}
+
+enum Job {
+    Save {
+        id: NoteId,
+        rev: u64,
+        text: String,
+        reply: async_channel::Sender<SaveOutcome>,
+    },
+    DropEmpty {
+        id: NoteId,
+        reply: async_channel::Sender<io::Result<()>>,
+    },
+    Sync(Box<dyn FnOnce(&Store) + Send>),
+}
+
+/// Serialises note disk writes onto one background thread so autosaves and tab
+/// switches stay off the UI thread while preserving write order and durability.
+pub struct OrderedStore {
+    store: Store,
+    latest_rev: Arc<[AtomicU64; LIMIT]>,
+    persisted_rev: Arc<[AtomicU64; LIMIT]>,
+    tx: Option<mpsc::Sender<Job>>,
+}
+
+impl OrderedStore {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            store: Store::new(data_dir),
+            latest_rev: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            persisted_rev: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            tx: None,
+        }
+    }
+
+    fn bump_rev(&self, id: NoteId) -> u64 {
+        self.latest_rev[id.slot()].fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn is_persisted(&self, id: NoteId, rev: u64) -> bool {
+        self.persisted_rev[id.slot()].load(Ordering::Acquire) >= rev
+    }
+
+    fn worker(&mut self) -> Option<&mpsc::Sender<Job>> {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<Job>();
+            let store = self.store.clone();
+            let latest_rev = Arc::clone(&self.latest_rev);
+            let persisted_rev = Arc::clone(&self.persisted_rev);
+            match std::thread::Builder::new()
+                .name("look-notes-writer".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            Job::Save {
+                                id,
+                                rev,
+                                text,
+                                reply,
+                            } => {
+                                let outcome = if latest_rev[id.slot()].load(Ordering::Acquire) > rev
+                                {
+                                    SaveOutcome::Superseded
+                                } else {
+                                    match store.save(id, &text) {
+                                        Ok(()) => {
+                                            persisted_rev[id.slot()].store(rev, Ordering::Release);
+                                            SaveOutcome::Saved
+                                        }
+                                        Err(err) => SaveOutcome::Error(err),
+                                    }
+                                };
+                                let _ = reply.send_blocking(outcome);
+                            }
+                            Job::DropEmpty { id, reply } => {
+                                let result = match store.delete(id) {
+                                    Ok(()) => Ok(()),
+                                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                                    Err(err) => Err(err),
+                                };
+                                let _ = reply.send_blocking(result);
+                            }
+                            Job::Sync(work) => work(&store),
+                        }
+                    }
+                }) {
+                Ok(_) => self.tx = Some(tx),
+                Err(err) => {
+                    eprintln!("Notes: writer thread failed to start: {err}");
+                }
+            }
+        }
+        self.tx.as_ref()
+    }
+
+    fn sync<T: Send + 'static>(&mut self, work: impl FnOnce(&Store) -> T + Send + 'static) -> T {
+        let Some(tx) = self.tx.as_ref() else {
+            return work(&self.store);
+        };
+        let (res_tx, res_rx) = mpsc::sync_channel(1);
+        let job = Job::Sync(Box::new(move |store| {
+            let _ = res_tx.send(work(store));
+        }));
+        match tx.send(job) {
+            Ok(()) => res_rx.recv().expect("notes writer thread panicked"),
+            Err(mpsc::SendError(Job::Sync(work))) => {
+                self.tx = None;
+                work(&self.store);
+                res_rx.recv().expect("sync fallback produced result")
+            }
+            Err(_) => unreachable!(),
+        }
+    }
+
+    /// Queue a background save for `id`, superseding any older queued save for
+    /// that slot.
+    pub fn save_async(
+        &mut self,
+        id: NoteId,
+        text: String,
+    ) -> (u64, async_channel::Receiver<SaveOutcome>) {
+        let rev = self.bump_rev(id);
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        let job = Job::Save {
+            id,
+            rev,
+            text,
+            reply: reply_tx,
+        };
+        let failed = match self.worker() {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return (rev, reply_rx),
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        self.tx = None;
+        if let Job::Save {
+            id,
+            rev,
+            text,
+            reply,
+        } = failed
+        {
+            let outcome = match self.store.save(id, &text) {
+                Ok(()) => {
+                    self.persisted_rev[id.slot()].store(rev, Ordering::Release);
+                    SaveOutcome::Saved
+                }
+                Err(err) => SaveOutcome::Error(err),
+            };
+            let _ = reply.send_blocking(outcome);
+        }
+        (rev, reply_rx)
+    }
+
+    /// Queue removal of an empty note slot, superseding any older queued save
+    /// for that slot.
+    pub fn drop_empty_async(&mut self, id: NoteId) -> async_channel::Receiver<io::Result<()>> {
+        self.bump_rev(id);
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        let job = Job::DropEmpty {
+            id,
+            reply: reply_tx,
+        };
+        let failed = match self.worker() {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return reply_rx,
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        self.tx = None;
+        if let Job::DropEmpty { id, reply } = failed {
+            let result = match self.store.delete(id) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            };
+            let _ = reply.send_blocking(result);
+        }
+        reply_rx
+    }
+
+    /// Wait for every previously queued background operation to finish.
+    pub fn flush(&mut self) {
+        self.sync(|_| ());
+    }
+
+    pub fn list(&mut self) -> io::Result<Vec<(NoteId, String)>> {
+        self.sync(|store| store.list())
+    }
+
+    pub fn create(&mut self, text: &str) -> io::Result<Option<NoteId>> {
+        let text = text.to_owned();
+        self.sync(move |store| store.create(&text))
+    }
+
+    pub fn save_sync(&mut self, id: NoteId, text: &str) -> io::Result<()> {
+        let rev = self.bump_rev(id);
+        let text = text.to_owned();
+        let persisted_rev = Arc::clone(&self.persisted_rev);
+        self.sync(move |store| {
+            let result = store.save(id, &text);
+            if result.is_ok() {
+                persisted_rev[id.slot()].store(rev, Ordering::Release);
+            }
+            result
+        })
+    }
+
+    pub fn drop_if_empty_sync(&mut self, id: NoteId, text: &str) -> io::Result<bool> {
+        if text.trim().is_empty() {
+            self.bump_rev(id);
+        }
+        let text = text.to_owned();
+        self.sync(move |store| store.drop_if_empty(id, &text))
+    }
+
+    pub fn delete_sync(&mut self, id: NoteId) -> io::Result<()> {
+        self.bump_rev(id);
+        self.sync(move |store| store.delete(id))
     }
 }
 
@@ -188,5 +427,60 @@ mod tests {
         assert_eq!(title(" \nsecond line"), "Untitled");
         assert_eq!(title(""), "Untitled");
         assert_eq!(normalize("one\r\ntwo\rthree"), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn ordered_store_keeps_newest_save_and_flushes_durably() {
+        let dir = TempDir::new();
+        let mut store = OrderedStore::new(&dir.0);
+        let id = store.create("initial").unwrap().unwrap();
+
+        let (rev1, rx1) = store.save_async(id, "first".into());
+        let (rev2, rx2) = store.save_async(id, "second".into());
+        let (rev3, rx3) = store.save_async(id, "final".into());
+        store.flush();
+
+        assert!(matches!(
+            rx1.recv_blocking().unwrap(),
+            SaveOutcome::Saved | SaveOutcome::Superseded
+        ));
+        assert!(matches!(
+            rx2.recv_blocking().unwrap(),
+            SaveOutcome::Saved | SaveOutcome::Superseded
+        ));
+        assert!(matches!(rx3.recv_blocking().unwrap(), SaveOutcome::Saved));
+        assert!(rev1 < rev2 && rev2 < rev3);
+        assert!(store.is_persisted(id, rev3));
+        assert_eq!(store.list().unwrap(), vec![(id, "final".to_owned())]);
+    }
+
+    #[test]
+    fn ordered_store_delete_is_never_resurrected_by_prior_async_saves() {
+        let dir = TempDir::new();
+        let mut store = OrderedStore::new(&dir.0);
+        let id = store.create("draft").unwrap().unwrap();
+
+        let (_rev1, rx1) = store.save_async(id, "edit 1".into());
+        let (_rev2, rx2) = store.save_async(id, "edit 2".into());
+        store.delete_sync(id).unwrap();
+
+        assert!(rx1.recv_blocking().is_ok());
+        assert!(rx2.recv_blocking().is_ok());
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ordered_store_drop_empty_async_frees_slot_before_subsequent_create() {
+        let dir = TempDir::new();
+        let mut store = OrderedStore::new(&dir.0);
+        let id = store.create("temporary").unwrap().unwrap();
+
+        let (_rev, _save_rx) = store.save_async(id, "updated".into());
+        let drop_rx = store.drop_empty_async(id);
+        let created = store.create("replacement").unwrap();
+
+        assert!(drop_rx.recv_blocking().unwrap().is_ok());
+        assert_eq!(created, Some(id));
+        assert_eq!(store.list().unwrap(), vec![(id, "replacement".to_owned())]);
     }
 }

@@ -72,6 +72,38 @@ struct SourcesReload {
     again: bool,
 }
 
+/// Tracks whether `Launcher::rows` belong to the current query or level.
+/// A background index refresh bumps `search_version` without bumping
+/// `query_version`, so current rows stay actionable while it re-queries.
+#[derive(Default)]
+struct QueryFreshness {
+    search_version: u64,
+    query_version: u64,
+    rows_query_version: u64,
+}
+
+impl QueryFreshness {
+    fn begin(&mut self, query_changed: bool) -> (u64, u64) {
+        self.search_version += 1;
+        if query_changed {
+            self.query_version += 1;
+        }
+        (self.search_version, self.query_version)
+    }
+
+    fn accepts(&self, search_version: u64) -> bool {
+        self.search_version == search_version
+    }
+
+    fn publish(&mut self, query_version: u64) {
+        self.rows_query_version = query_version;
+    }
+
+    fn is_stale(&self) -> bool {
+        self.rows_query_version != self.query_version
+    }
+}
+
 /// How Enter on a block row went, decided off the draw thread.
 enum Performed {
     /// The block asks first; the question goes to the menu.
@@ -197,8 +229,9 @@ pub struct Launcher {
     /// Bumped on every menu open and close, so a list still resolving when
     /// the user moved on cannot open behind them.
     menu_token: u64,
-    /// Bumped per keystroke; a search that comes back for an older one is dropped.
-    version: u64,
+    /// Tracks which search and query/level produced `rows`; stale answers are
+    /// dropped and prior-query rows are kept non-actionable while searching.
+    freshness: QueryFreshness,
     /// A search for the current text is out; "No results" waits for it.
     searching: bool,
     /// The last search came back empty and "No results" is on screen. While
@@ -334,7 +367,7 @@ impl Launcher {
             confirm_seq: 0,
             confirm_yes: false,
             pressed: None,
-            version: 0,
+            freshness: QueryFreshness::default(),
             searching: false,
             no_results_shown: false,
             _search: None,
@@ -408,7 +441,7 @@ impl Launcher {
     /// A pin the index just gained shows up too.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.bar.refresh_pins(cx);
-        self.search(cx);
+        self.run_search(false, cx);
     }
 
     /// The backend's setup problems: the sticky notice shows the ones not
@@ -431,9 +464,13 @@ impl Launcher {
     }
 
     fn search(&mut self, cx: &mut Context<Self>) {
-        self.version += 1;
+        self.run_search(true, cx);
+    }
+
+    fn run_search(&mut self, query_changed: bool, cx: &mut Context<Self>) {
+        let (version, query_version) = self.freshness.begin(query_changed);
         self.searching = false;
-        let version = self.version;
+        self._search = None;
         let query = self.input.read(cx).text().to_string();
         // A level owns the list: its rows are produced live and are not in
         // the index, so typing filters them rather than searching.
@@ -442,6 +479,7 @@ impl Launcher {
             self.no_results_shown = false;
             self.close_menu();
             self.set_rows(self.levels.rows(&query));
+            self.freshness.publish(query_version);
             self.selected = 0;
             cx.notify();
             return;
@@ -461,13 +499,14 @@ impl Launcher {
         self.close_menu();
         if home {
             self.set_rows(Vec::new());
+            self.freshness.publish(query_version);
             self.selected = 0;
             cx.notify();
             return;
         }
         // Catalog rows are local. Refresh them before Enter can open a stale row.
         if mode.is_menu() {
-            self.finish_search(query::run(&query), &query, cx);
+            self.finish_search(query::run(&query), &query, query_version, cx);
             return;
         }
         // From an empty list there is nothing to spare by waiting.
@@ -500,16 +539,23 @@ impl Launcher {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                if this.version != version {
+                if !this.freshness.accepts(version) {
                     return;
                 }
-                this.finish_search(rows, &query, cx);
+                this.finish_search(rows, &query, query_version, cx);
             });
         }));
     }
 
-    fn finish_search(&mut self, rows: Vec<Row>, query: &str, cx: &mut Context<Self>) {
+    fn finish_search(
+        &mut self,
+        rows: Vec<Row>,
+        query: &str,
+        query_version: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.searching = false;
+        self.freshness.publish(query_version);
         // Empty again: nothing on screen changes, so nothing is redrawn.
         if rows.is_empty() && self.rows.is_empty() && self.no_results_shown {
             return;
@@ -1087,9 +1133,13 @@ impl Launcher {
         true
     }
 
+    fn rows_stale(&self) -> bool {
+        self.freshness.is_stale()
+    }
+
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
         self.close_menu();
-        if !self.rows.is_empty() {
+        if !self.rows_stale() && !self.rows.is_empty() {
             let len = self.rows.len() as isize;
             self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
             self.navigated = Some(self.input.read(cx).text().to_string());
@@ -1098,7 +1148,18 @@ impl Launcher {
         true
     }
 
+    /// The selected row when `self.rows` belongs to the current query or level.
+    /// Returns `None` while prior-query rows are still shown, so Enter and row
+    /// shortcuts never act on stale results.
     fn selected_row(&self) -> Option<&Row> {
+        (!self.rows_stale())
+            .then(|| self.displayed_selected_row())
+            .flatten()
+    }
+
+    /// The row currently highlighted on screen, including while a newer query
+    /// is still debouncing or running.
+    fn displayed_selected_row(&self) -> Option<&Row> {
         self.picked().map(|i| &self.rows[i])
     }
 
@@ -1194,10 +1255,7 @@ impl Launcher {
                 );
             }
             Open::Prefix(prefix) => self.set_query(&prefix, cx),
-            Open::Command(id)
-                if self.mode == Mode::CommandMenu
-                    || (self.mode == Mode::Search && !self.searching) =>
-            {
+            Open::Command(id) if self.mode == Mode::CommandMenu || self.mode == Mode::Search => {
                 if let Some(index) = Commands::index_of(&id) {
                     let entry = &crate::modes::COMMAND_ENTRIES[index];
                     if let Some(power) = &entry.power {
@@ -1211,7 +1269,7 @@ impl Launcher {
                 }
             }
             Open::Command(_) => {}
-            Open::Settings if self.mode == Mode::Search && !self.searching => {
+            Open::Settings if self.mode == Mode::Search => {
                 self.open_settings(cx);
             }
             Open::Settings => {}
@@ -1399,6 +1457,9 @@ impl Launcher {
     /// underneath. The blocker is asked first, since a banner behind a hidden
     /// window explains nothing; the copy happens either way.
     fn paste_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.picked.is_empty() && self.rows_stale() {
+            return true;
+        }
         let Some(work) = self.paste_write().map(clipwrite::ordered) else {
             self.banner
                 .show(PASTE_NOTHING.into(), Tone::Info, banner::PASTE_BLOCKED, cx);
@@ -2423,7 +2484,7 @@ impl Launcher {
         let empty_search = self.rows.is_empty() && (!self.searching || self.no_results_shown);
         let hint_items = results_footer_items(
             self.mode,
-            self.selected_row().map(|row| &row.open),
+            self.displayed_selected_row().map(|row| &row.open),
             self.levels.is_active(),
             empty_search,
         );
@@ -3073,6 +3134,40 @@ mod tests {
         assert_eq!(digit_key("9"), Some(9));
         assert_eq!(digit_key("0"), None);
         assert_eq!(digit_key("a"), None);
+    }
+
+    #[test]
+    fn query_freshness_marks_prior_rows_stale_until_the_new_query_lands() {
+        let mut freshness = QueryFreshness::default();
+        assert!(!freshness.is_stale());
+
+        let (v1, q1) = freshness.begin(true);
+        assert!(freshness.is_stale());
+        assert!(freshness.accepts(v1));
+
+        freshness.publish(q1);
+        assert!(!freshness.is_stale());
+
+        // A background index refresh re-runs the same query without making the
+        // already-matching rows stale.
+        let (v2, q2) = freshness.begin(false);
+        assert!(!freshness.is_stale());
+        assert!(!freshness.accepts(v1));
+        assert!(freshness.accepts(v2));
+        assert_eq!(q2, q1);
+
+        // Typing a new query marks prior rows stale until that query finishes,
+        // even if an index refresh interrupts before it completes.
+        let (v3, q3) = freshness.begin(true);
+        assert!(freshness.is_stale());
+        let (v4, q4) = freshness.begin(false);
+        assert!(!freshness.accepts(v3));
+        assert!(freshness.accepts(v4));
+        assert_eq!(q4, q3);
+        assert!(freshness.is_stale());
+
+        freshness.publish(q4);
+        assert!(!freshness.is_stale());
     }
 
     #[test]

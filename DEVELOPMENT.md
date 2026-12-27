@@ -18,9 +18,11 @@ From a regular prompt, prefix the command with
 `scripts\windows\with-vcvars.bat`. The root Makefile also provides
 `make app-run` and `make app-run-release`.
 
-A debug build uses `config.dev` and `talaria.dev.db` under the
-[Talaria data directory](README.md#data). Quit a running release before
-testing the launcher hotkey. For the local control endpoint and isolated
+A debug build keeps its data in the `dev` subdirectory of the
+[Talaria data directory](README.md#data). Existing `config.dev` and
+`talaria.dev.db` files at the old location still work. Set `TALARIA_DATA_DIR`
+to choose a disposable directory. Quit a running release before testing the
+launcher hotkey. For the local control endpoint and isolated
 measurement runs, see the [gpui developer notes](apps/linows/gpui/README.md).
 
 ## Verify changes
