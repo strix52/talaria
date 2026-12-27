@@ -382,6 +382,16 @@ impl SqliteStore {
         indexed_at_unix_s: Option<i64>,
     ) -> StorageResult<()> {
         let tx = self.write_tx()?;
+        Self::upsert_in_transaction(&tx, candidates, indexed_at_unix_s)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_in_transaction(
+        tx: &rusqlite::Transaction<'_>,
+        candidates: &[Candidate],
+        indexed_at_unix_s: Option<i64>,
+    ) -> StorageResult<()> {
         {
             let mut stmt = tx.prepare(
                 // Interim write-reduction (see specs/indexing-scale.md): the `WHERE`
@@ -429,7 +439,6 @@ impl SqliteStore {
                 ])?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -891,56 +900,59 @@ impl SqliteStore {
         Ok(removed)
     }
 
-    /// Deletes the rows at each of `paths` or anywhere under it whose id
-    /// starts with one of `prefixes`, with their usage. For the file watcher:
-    /// a folder that went takes every row the walk listed inside it. Either
-    /// separator counts, and ASCII case is ignored, as on Windows. Returns how
-    /// many rows went.
-    pub fn delete_rows_at_or_under(
+    /// One transaction for a watcher batch. Every subtree key is a canonical
+    /// candidate ID without its trailing slash. The slash bounds its children
+    /// and excludes similarly named siblings.
+    pub fn apply_candidate_changes(
         &mut self,
-        paths: &[&str],
-        prefixes: &[&str],
-    ) -> StorageResult<usize> {
-        if paths.is_empty() || prefixes.is_empty() {
-            return Ok(0);
+        removed: &HashSet<String>,
+        subtrees: &HashSet<String>,
+        candidates: &[Candidate],
+    ) -> StorageResult<()> {
+        if removed.is_empty() && subtrees.is_empty() && candidates.is_empty() {
+            return Ok(());
         }
-        let ids: Vec<String> = prefixes
-            .iter()
-            .map(|p| format!("{}%", like_escape(p)))
-            .collect();
-        let id_clause = (0..ids.len())
-            .map(|i| format!("id LIKE ?{} ESCAPE '\\'", i + 4))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let rows = format!(
-            "SELECT id FROM candidates
-             WHERE (path LIKE ?1 ESCAPE '\\' OR path LIKE ?2 ESCAPE '\\' OR path LIKE ?3 ESCAPE '\\')
-               AND ({id_clause})"
-        );
+        let indexed_at = Some(current_unix_s()?);
         let tx = self.write_tx()?;
-        let mut removed = 0;
-        for path in paths {
-            let at = like_escape(path.trim_end_matches(['/', '\\']));
-            if at.is_empty() {
-                continue;
-            }
-            let under_back = format!("{at}\\\\%");
-            let under_slash = format!("{at}/%");
-            let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&at, &under_back, &under_slash];
-            for id in &ids {
-                bindings.push(id);
+        if !removed.is_empty() || !subtrees.is_empty() {
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _removed_ids (id TEXT PRIMARY KEY);
+                 DELETE FROM _removed_ids;",
+            )?;
+            {
+                let mut insert =
+                    tx.prepare("INSERT OR IGNORE INTO _removed_ids (id) VALUES (?1)")?;
+                for id in removed {
+                    insert.execute([id])?;
+                }
+                let mut insert_children = tx.prepare(
+                    "INSERT OR IGNORE INTO _removed_ids (id)
+                     SELECT id FROM candidates WHERE id >= ?1 AND id < ?2",
+                )?;
+                // ASCII '0' immediately follows '/', under the column's binary
+                // collation. This prefix range uses the candidates primary key.
+                for id in subtrees {
+                    let prefix = id.trim_end_matches('/');
+                    if prefix.is_empty() {
+                        continue;
+                    }
+                    insert_children.execute(params![format!("{prefix}/"), format!("{prefix}0")])?;
+                }
             }
             tx.execute(
-                &format!("DELETE FROM usage_events WHERE candidate_id IN ({rows})"),
-                bindings.as_slice(),
+                "DELETE FROM usage_events WHERE candidate_id IN (SELECT id FROM _removed_ids)",
+                [],
             )?;
-            removed += tx.execute(
-                &format!("DELETE FROM candidates WHERE id IN ({rows})"),
-                bindings.as_slice(),
+            tx.execute(
+                "DELETE FROM candidates WHERE id IN (SELECT id FROM _removed_ids)",
+                [],
             )?;
         }
+        if !candidates.is_empty() {
+            Self::upsert_in_transaction(&tx, candidates, indexed_at)?;
+        }
         tx.commit()?;
-        Ok(removed)
+        Ok(())
     }
 
     /// Deletes every candidate whose `id` starts with `prefix` and is NOT in `keep_ids`,
@@ -1643,23 +1655,36 @@ mod tests {
         let mut store = SqliteStore::open_in_memory().expect("open sqlite in memory");
         store
             .upsert_candidates(&[
-                candidate("folder:/r/Docs", "Docs", "/r/Docs"),
-                candidate("file:/r/Docs/a.txt", "a.txt", "/r/Docs/a.txt"),
-                candidate("file:/r/Docs/sub/b.txt", "b.txt", "/r/Docs/sub/b.txt"),
-                candidate("file:/r/Docs2/c.txt", "c.txt", "/r/Docs2/c.txt"),
+                candidate("folder:/r/docs", "Docs", "/r/Docs"),
+                candidate("file:/r/docs/a.txt", "a.txt", "/r/Docs/a.txt"),
+                candidate("file:/r/docs/sub/b.txt", "b.txt", "/r/Docs/sub/b.txt"),
+                candidate("file:/r/docs2/c.txt", "c.txt", "/r/Docs2/c.txt"),
                 candidate("app:docs", "Docs App", "/r/Docs/app"),
-                candidate("file:c:/u/docs/d.txt", "d.txt", "C:\\U\\Docs\\d.txt"),
-                candidate("file:/r/Docs_x", "Docs_x", "/r/Docs_x"),
+                candidate("file:c:/u/docs/d.txt", "d.txt", "C:/U/Docs\\d.txt"),
+                candidate("file:/r/docs_x", "Docs_x", "/r/Docs_x"),
             ])
             .expect("insert candidates");
         store
-            .record_usage_event("file:/r/Docs/a.txt", "open")
+            .record_usage_event("file:/r/docs/a.txt", "open")
             .expect("record usage");
 
-        let removed = store
-            .delete_rows_at_or_under(&["/r/Docs/", "C:\\u\\docs"], &["file:", "folder:"])
+        let removed = HashSet::from(["folder:/r/docs".to_string()]);
+        let subtrees = HashSet::from(["file:/r/docs".to_string(), "file:c:/u/docs".to_string()]);
+        let mut invalid = candidate("file:invalid", "Invalid", "invalid");
+        invalid.use_count = u64::MAX;
+        assert!(
+            store
+                .apply_candidate_changes(&removed, &subtrees, &[invalid])
+                .is_err()
+        );
+        assert_eq!(
+            store.load_candidates(None).unwrap().len(),
+            7,
+            "failed upsert rolls back deletes"
+        );
+        store
+            .apply_candidate_changes(&removed, &subtrees, &[])
             .expect("delete rows");
-        assert_eq!(removed, 4);
         let mut left: Vec<String> = store
             .load_candidates(None)
             .expect("load candidates")
@@ -1669,12 +1694,72 @@ mod tests {
         left.sort();
         // A sibling that only shares the name's start stays, an `_` is not a
         // wildcard, and a row that isn't the walk's stays its source's.
-        assert_eq!(left, ["app:docs", "file:/r/Docs2/c.txt", "file:/r/Docs_x"]);
+        assert_eq!(left, ["app:docs", "file:/r/docs2/c.txt", "file:/r/docs_x"]);
         let usage: i64 = store
             .conn
             .query_row("SELECT COUNT(*) FROM usage_events", [], |row| row.get(0))
             .expect("count usage");
         assert_eq!(usage, 0);
+    }
+
+    #[test]
+    fn apply_candidate_changes_replaces_atomically_and_respects_ascii_boundaries() {
+        let mut store = SqliteStore::open_in_memory().expect("open sqlite in memory");
+        store
+            .upsert_candidates(&[
+                candidate("folder:/r/docs", "Docs", "/r/Docs"),
+                candidate("folder:/r/docs/sub", "sub", "/r/Docs/sub"),
+                candidate("file:/r/docs/sub/a.txt", "a.txt", "/r/Docs/sub/a.txt"),
+                // Characters immediately adjacent to '/' (0x2F) in ASCII: '-', '.', '0'.
+                candidate("file:/r/docs-next", "docs-next", "/r/docs-next"),
+                candidate("file:/r/docs.txt", "docs.txt", "/r/docs.txt"),
+                candidate("file:/r/docs0/b.txt", "b.txt", "/r/docs0/b.txt"),
+                candidate("file:/r/keep.txt", "keep.txt", "/r/keep.txt"),
+            ])
+            .expect("insert candidates");
+        store
+            .record_usage_event("file:/r/keep.txt", "open")
+            .expect("record keep usage");
+        store
+            .record_usage_event("file:/r/docs/sub/a.txt", "open")
+            .expect("record removed usage");
+
+        // Replace folder:/r/docs (and its subtree) with file:/r/docs in one tx,
+        // while also updating an unrelated surviving row.
+        let removed = HashSet::from(["folder:/r/docs".to_string()]);
+        let subtrees = HashSet::from(["file:/r/docs/".to_string(), "folder:/r/docs".to_string()]);
+        let mut updated_keep = candidate("file:/r/keep.txt", "keep.txt", "/r/keep.txt");
+        updated_keep.fs_modified_at_unix_s = Some(99);
+        let replacement = Candidate::new("file:/r/docs", CandidateKind::File, "Docs", "/r/Docs");
+
+        store
+            .apply_candidate_changes(&removed, &subtrees, &[replacement, updated_keep])
+            .expect("apply replacement");
+
+        let rows = store.load_candidates(None).expect("load candidates");
+        let mut ids: Vec<&str> = rows.iter().map(|row| row.id.as_ref()).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                "file:/r/docs",
+                "file:/r/docs-next",
+                "file:/r/docs.txt",
+                "file:/r/docs0/b.txt",
+                "file:/r/keep.txt",
+            ]
+        );
+        let keep = rows
+            .iter()
+            .find(|row| row.id.as_ref() == "file:/r/keep.txt")
+            .expect("keep stays");
+        assert_eq!(keep.use_count, 1);
+        assert_eq!(keep.fs_modified_at_unix_s, Some(99));
+
+        // Empty batch is a clean no-op.
+        store
+            .apply_candidate_changes(&HashSet::new(), &HashSet::new(), &[])
+            .expect("empty batch");
     }
 
     #[test]

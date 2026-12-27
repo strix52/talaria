@@ -14,7 +14,7 @@ use crate::theme::{self, Theme};
 
 use super::{Commands, KeyOutcome};
 use editor::Editor;
-use storage::{NoteId, Store, normalize, title};
+use storage::{NoteId, OrderedStore, SaveOutcome, normalize, title};
 
 pub const ID: &str = "note";
 const SAVE_DELAY: Duration = Duration::from_millis(400);
@@ -23,13 +23,33 @@ const TAB_MAX_WIDTH: f32 = 112.0;
 const TAB_GAP: f32 = 4.0;
 const LIMIT_MESSAGE: &str = "5 notes is the limit. Delete one to make room.";
 
-pub struct Pad {
-    store: Store,
-    editor: Editor,
-    notes: Vec<(NoteId, String)>,
-    active: Option<usize>,
+struct Note {
+    id: NoteId,
+    text: String,
+    /// True when `text` has edits not yet queued for disk.
     dirty: bool,
+    /// Revision of the in-flight async save for `text`, if any.
+    pending_save: Option<u64>,
+}
+
+impl Note {
+    fn clean(id: NoteId, text: String) -> Self {
+        Self {
+            id,
+            text,
+            dirty: false,
+            pending_save: None,
+        }
+    }
+}
+
+pub struct Pad {
+    store: OrderedStore,
+    editor: Editor,
+    notes: Vec<Note>,
+    active: Option<usize>,
     timer: Option<Task<()>>,
+    pending_drops: usize,
     status: Option<String>,
     limit_hint: Option<Task<()>>,
 }
@@ -40,12 +60,12 @@ impl Pad {
         cx.observe(&input, |this, _, cx| this.commands.note.input_changed(cx))
             .detach();
         Self {
-            store: Store::new(&linows_backend::startup::data_dir()),
+            store: OrderedStore::new(&linows_backend::startup::data_dir()),
             editor: Editor::new(input),
             notes: Vec::new(),
             active: None,
-            dirty: false,
             timer: None,
+            pending_drops: 0,
             status: None,
             limit_hint: None,
         }
@@ -61,15 +81,18 @@ impl Pad {
         }
         self.status = None;
         self.limit_hint = None;
-        let previous = self.active.map(|index| self.notes[index].0);
+        let previous = self.active.map(|index| self.notes[index].id);
         match self.store.list() {
             Ok(notes) => {
-                self.notes = notes;
+                self.notes = notes
+                    .into_iter()
+                    .map(|(id, text)| Note::clean(id, text))
+                    .collect();
                 self.active = None;
                 if let Some(index) = self
                     .notes
                     .iter()
-                    .position(|(id, _)| Some(*id) == previous)
+                    .position(|note| Some(note.id) == previous)
                     .or_else(|| (!self.notes.is_empty()).then_some(0))
                 {
                     self.open(index, cx);
@@ -84,21 +107,34 @@ impl Pad {
 
     fn open(&mut self, index: usize, cx: &mut Context<Launcher>) {
         self.active = Some(index);
-        self.editor.reset(&self.notes[index].1, cx);
+        self.editor.reset(&self.notes[index].text, cx);
         cx.notify();
     }
 
     fn switch(&mut self, index: usize, cx: &mut Context<Launcher>) {
-        let Some(&(id, _)) = self.notes.get(index) else {
+        let Some(target_id) = self.notes.get(index).map(|note| note.id) else {
             return;
         };
-        if self.active == Some(index) || !self.leave(cx) {
+        if self.active == Some(index) {
             return;
+        }
+        self.timer = None;
+        self.capture(cx);
+        if let Some(active) = self.active {
+            let active_id = self.notes[active].id;
+            let empty = self.notes[active].text.trim().is_empty();
+            if empty && self.editor.input.read(cx).marked_range().is_none() {
+                self.notes.remove(active);
+                self.active = None;
+                self.enqueue_drop_empty(active_id, cx);
+            } else if self.notes[active].dirty {
+                self.enqueue_save(active, cx);
+            }
         }
         self.status = None;
         self.limit_hint = None;
-        if let Some(index) = self.notes.iter().position(|(other, _)| *other == id) {
-            self.open(index, cx);
+        if let Some(target_index) = self.notes.iter().position(|note| note.id == target_id) {
+            self.open(target_index, cx);
         }
     }
 
@@ -110,8 +146,8 @@ impl Pad {
         match self.store.create(text) {
             Ok(Some(id)) => {
                 self.status = None;
-                let index = self.notes.partition_point(|(other, _)| other < &id);
-                self.notes.insert(index, (id, text.to_owned()));
+                let index = self.notes.partition_point(|other| other.id < id);
+                self.notes.insert(index, Note::clean(id, text.to_owned()));
                 self.open(index, cx);
             }
             Ok(None) if append_at_limit && self.active.is_some() => {
@@ -122,10 +158,14 @@ impl Pad {
                     }
                     input.insert(text, cx);
                 });
+                self.timer = None;
                 self.capture(cx);
-                if self.save(cx) {
-                    self.status = None;
+                if let Some(active) = self.active
+                    && self.notes[active].dirty
+                {
+                    self.enqueue_save(active, cx);
                 }
+                self.status = None;
             }
             Ok(None) if !append_at_limit => self.show_limit_hint(cx),
             Ok(None) => {}
@@ -152,8 +192,8 @@ impl Pad {
         let Some(index) = self.active else {
             return;
         };
-        let (id, text) = self.notes[index].clone();
-        let name = title(&text).to_owned();
+        let id = self.notes[index].id;
+        let name = title(&self.notes[index].text).to_owned();
         let launcher = cx.entity();
         // Deferred: the launcher is mid-update while this pad runs.
         cx.defer(move |cx| {
@@ -172,16 +212,15 @@ impl Pad {
     }
 
     fn delete(&mut self, id: NoteId, cx: &mut Context<Launcher>) {
-        let Some(index) = self.notes.iter().position(|(other, _)| *other == id) else {
+        let Some(index) = self.notes.iter().position(|other| other.id == id) else {
             return;
         };
-        match self.store.delete(id) {
+        match self.store.delete_sync(id) {
             Ok(()) => {
                 let was_active = self.active == Some(index);
                 self.notes.remove(index);
                 if was_active {
                     self.timer = None;
-                    self.dirty = false;
                     self.status = None;
                     if self.notes.is_empty() {
                         self.active = None;
@@ -204,11 +243,13 @@ impl Pad {
         };
         let input = self.editor.input.read(cx);
         // Wait for IME to commit so an unfinished composition never reaches disk.
-        if input.marked_range().is_some() || input.text() == self.notes[index].1 {
+        if input.marked_range().is_some() || input.text() == self.notes[index].text {
             return false;
         }
-        self.notes[index].1 = input.text().to_owned();
-        self.dirty = true;
+        let note = &mut self.notes[index];
+        note.text = input.text().to_owned();
+        note.dirty = true;
+        note.pending_save = None;
         true
     }
 
@@ -216,8 +257,92 @@ impl Pad {
         if self.capture(cx) {
             self.timer = Some(cx.spawn(async move |launcher, cx| {
                 cx.background_executor().timer(SAVE_DELAY).await;
-                let _ = launcher.update(cx, |this, cx| this.commands.note.save(cx));
+                let _ = launcher.update(cx, |this, cx| this.commands.note.autosave(cx));
             }));
+        }
+    }
+
+    fn autosave(&mut self, cx: &mut Context<Launcher>) {
+        if let Some(index) = self.active
+            && self.notes[index].dirty
+        {
+            self.enqueue_save(index, cx);
+        }
+    }
+
+    fn enqueue_save(&mut self, index: usize, cx: &mut Context<Launcher>) {
+        let id = self.notes[index].id;
+        let text = self.notes[index].text.clone();
+        let (rev, rx) = self.store.save_async(id, text);
+        let note = &mut self.notes[index];
+        note.dirty = false;
+        note.pending_save = Some(rev);
+        cx.spawn(async move |launcher, cx| {
+            let outcome = rx.recv().await;
+            let _ = launcher.update(cx, |this, cx| {
+                this.commands.note.finish_async_save(id, rev, outcome, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_async_save(
+        &mut self,
+        id: NoteId,
+        rev: u64,
+        outcome: Result<SaveOutcome, async_channel::RecvError>,
+        cx: &mut Context<Launcher>,
+    ) {
+        let Some(index) = self.notes.iter().position(|note| note.id == id) else {
+            return;
+        };
+        if self.notes[index].pending_save != Some(rev) {
+            return;
+        }
+        match outcome {
+            Ok(SaveOutcome::Saved) => {
+                self.notes[index].pending_save = None;
+                self.clear_save_error(cx);
+            }
+            Ok(SaveOutcome::Error(err)) => {
+                self.notes[index].pending_save = None;
+                self.notes[index].dirty = true;
+                self.error("Could not save the note", err, cx);
+            }
+            Ok(SaveOutcome::Superseded) | Err(_) => {
+                // Only reachable if a later op (e.g. a failed delete) bumped
+                // the slot revision without saving this text.
+                self.notes[index].pending_save = None;
+                self.notes[index].dirty = true;
+            }
+        }
+    }
+
+    fn enqueue_drop_empty(&mut self, id: NoteId, cx: &mut Context<Launcher>) {
+        self.pending_drops += 1;
+        let rx = self.store.drop_empty_async(id);
+        cx.spawn(async move |launcher, cx| {
+            let result = rx.recv().await;
+            let _ = launcher.update(cx, |this, cx| {
+                let pad = &mut this.commands.note;
+                pad.pending_drops = pad.pending_drops.saturating_sub(1);
+                if let Ok(Err(err)) = result {
+                    pad.error("Could not remove the empty note", err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn clear_save_error(&mut self, cx: &mut Context<Launcher>) {
+        if self
+            .status
+            .as_deref()
+            .is_some_and(|status| status.starts_with("Could not save the note"))
+            && self.notes.iter().all(|note| !note.dirty)
+        {
+            self.status = None;
+            cx.notify();
         }
     }
 
@@ -226,13 +351,14 @@ impl Pad {
         self.capture(cx);
         if let Some(index) = self.active
             && self.editor.input.read(cx).marked_range().is_none()
+            && self.notes[index].text.trim().is_empty()
         {
-            let (id, text) = &self.notes[index];
-            match self.store.drop_if_empty(*id, text) {
+            let id = self.notes[index].id;
+            let text = self.notes[index].text.clone();
+            match self.store.drop_if_empty_sync(id, &text) {
                 Ok(true) => {
                     self.notes.remove(index);
                     self.active = None;
-                    self.dirty = false;
                     self.status = None;
                     self.editor.reset("", cx);
                     cx.notify();
@@ -244,28 +370,41 @@ impl Pad {
                 }
             }
         }
-        self.save(cx)
+        self.flush_and_save_all(cx)
     }
 
-    fn save(&mut self, cx: &mut Context<Launcher>) -> bool {
-        if self.dirty
-            && let Some(index) = self.active
-        {
-            let (id, text) = &self.notes[index];
-            if let Err(err) = self.store.save(*id, text) {
-                self.error("Could not save the note", err, cx);
-                return false;
-            }
-            self.dirty = false;
-            if self
-                .status
-                .as_deref()
-                .is_some_and(|status| status.starts_with("Could not save the note"))
-            {
-                self.status = None;
-                cx.notify();
+    fn flush_and_save_all(&mut self, cx: &mut Context<Launcher>) -> bool {
+        if self.pending_drops > 0 || self.notes.iter().any(|note| note.pending_save.is_some()) {
+            self.store.flush();
+            for note in &mut self.notes {
+                if let Some(rev) = note.pending_save.take()
+                    && !self.store.is_persisted(note.id, rev)
+                {
+                    note.dirty = true;
+                }
             }
         }
+        let mut failed = None;
+        for note in &mut self.notes {
+            if !note.dirty {
+                continue;
+            }
+            match self.store.save_sync(note.id, &note.text) {
+                Ok(()) => {
+                    note.dirty = false;
+                    note.pending_save = None;
+                }
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = failed {
+            self.error("Could not save the note", err, cx);
+            return false;
+        }
+        self.clear_save_error(cx);
         true
     }
 
@@ -317,7 +456,7 @@ pub fn panel(commands: &Commands, th: &Theme, cx: &mut Context<Launcher>) -> Div
         .flex_shrink_0()
         .items_center()
         .gap(px(TAB_GAP))
-        .children(pad.notes.iter().enumerate().map(|(index, (_, text))| {
+        .children(pad.notes.iter().enumerate().map(|(index, note)| {
             let active = pad.active == Some(index);
             div()
                 .id(("note-tab", index))
@@ -335,7 +474,12 @@ pub fn panel(commands: &Commands, th: &Theme, cx: &mut Context<Launcher>) -> Div
                 .hover(|style| style.bg(th.selection_fill).text_color(th.text))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| this.commands.note.switch(index, cx)))
-                .child(div().min_w_0().truncate().child(title(text).to_owned()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(title(&note.text).to_owned()),
+                )
                 .when(active, |tab| {
                     tab.child(
                         div()

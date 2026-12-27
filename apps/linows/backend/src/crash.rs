@@ -27,10 +27,8 @@ pub fn install_panic_hook() {
         let message = panic_message(info);
         let log_path = append_crash_log(&message);
 
-        // Background-thread panics don't take the process down - stay quiet
-        // beyond the log. A main-thread panic unwinds out of `main`, so this
-        // dialog is the only thing the user would ever see.
-        if std::thread::current().name() == Some("main") {
+        // Abort builds terminate the process on a panic on any thread.
+        if cfg!(panic = "abort") || std::thread::current().name() == Some("main") {
             show_native_dialog(&message, log_path.as_deref());
         }
     }));

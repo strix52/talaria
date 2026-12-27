@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Serialize)]
 pub struct ConfigPayload {
     pub path: String,
@@ -21,23 +23,29 @@ pub fn get_config() -> ConfigPayload {
     let path = config_file_path();
     let path_str = path.to_string_lossy().to_string();
     let contents = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut entries = Vec::new();
+    ConfigPayload {
+        path: path_str,
+        entries: parse_config_entries(&contents),
+    }
+}
+
+/// Parses config lines keeping only the last effective assignment per key,
+/// matching the parser's last-value-wins semantics.
+fn parse_config_entries(contents: &str) -> Vec<ConfigEntry> {
+    let mut entries: Vec<ConfigEntry> = Vec::new();
     for line in contents.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
-            entries.push(ConfigEntry {
-                key: key.trim().to_string(),
-                value: value.trim().to_string(),
-            });
+            let key = key.trim().to_string();
+            let value = value.trim().to_string();
+            entries.retain(|existing| existing.key != key);
+            entries.push(ConfigEntry { key, value });
         }
     }
-    ConfigPayload {
-        path: path_str,
-        entries,
-    }
+    entries
 }
 pub fn set_config(updates: Vec<ConfigUpdate>) -> Result<(), String> {
     write_config(updates, &[])
@@ -47,37 +55,52 @@ pub fn set_config(updates: Vec<ConfigUpdate>) -> Result<(), String> {
 /// One writer at a time: this is a read-modify-write of the whole file,
 /// and two threads crossing would drop each other's keys.
 pub fn write_config(updates: Vec<ConfigUpdate>, removals: &[String]) -> Result<(), String> {
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _writing = WRITING
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = config_file_path();
+    write_config_to(&path, &updates, removals)?;
+    invalidate_cache();
+    Ok(())
+}
+
+fn write_config_to(
+    path: &std::path::Path,
+    updates: &[ConfigUpdate],
+    removals: &[String],
+) -> Result<(), String> {
     // Distinguish "file absent" (fine, start from empty) from "file exists but
     // is unreadable" (bad permissions, non-UTF-8). Treating an unreadable file
     // as empty and writing back only this call's keys would erase every other
     // setting, comment, and blank line - a single slider save wiping the file.
-    let contents = match std::fs::read_to_string(&path) {
+    let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("Refusing to overwrite an unreadable config: {e}")),
     };
+    let output = apply_config_edits(&contents, updates, removals);
+    look_engine::config::replace_file(path, &output)
+        .map_err(|e| format!("Failed to write config: {e}"))
+}
+
+fn apply_config_edits(contents: &str, updates: &[ConfigUpdate], removals: &[String]) -> String {
     let mut lines: Vec<String> = contents
         .lines()
         .filter(|line| !removals.iter().any(|key| assigns(line, key)))
         .map(|l| l.to_string())
         .collect();
 
-    for update in &updates {
+    for update in updates {
         let new_line = format!("{}={}", update.key, update.value);
-        let mut found = false;
-        for line in &mut lines {
-            if assigns(line, &update.key) {
-                *line = new_line.clone();
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        if let Some(last) = lines.iter().rposition(|line| assigns(line, &update.key)) {
+            lines[last] = new_line;
+            let mut index = 0;
+            lines.retain(|line| {
+                let keep = index == last || !assigns(line, &update.key);
+                index += 1;
+                keep
+            });
+        } else {
             lines.push(new_line);
         }
     }
@@ -86,9 +109,7 @@ pub fn write_config(updates: Vec<ConfigUpdate>, removals: &[String]) -> Result<(
     if !output.ends_with('\n') {
         output.push('\n');
     }
-    std::fs::write(&path, output).map_err(|e| format!("Failed to write config: {e}"))?;
-    invalidate_cache();
-    Ok(())
+    output
 }
 /// An uncommented `key=...` line for `key`.
 fn assigns(line: &str, key: &str) -> bool {
@@ -100,11 +121,18 @@ fn assigns(line: &str, key: &str) -> bool {
 }
 
 pub fn reset_config() -> Result<(), String> {
+    let _writing = WRITING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = config_file_path();
-    std::fs::write(&path, default_config_contents())
-        .map_err(|e| format!("Failed to reset config: {e}"))?;
+    reset_config_to(&path)?;
     invalidate_cache();
     Ok(())
+}
+
+fn reset_config_to(path: &std::path::Path) -> Result<(), String> {
+    look_engine::config::replace_file(path, &default_config_contents())
+        .map_err(|e| format!("Failed to reset config: {e}"))
 }
 
 /// Reset's template: the engine's, then keys only this shell reads.
@@ -357,5 +385,76 @@ mod tests {
 bar_slot=none
 "
         ));
+    }
+
+    #[test]
+    fn parse_config_entries_keeps_last_effective_value_per_key() {
+        let entries = parse_config_entries(
+            "# comment\n\
+             ui_theme=dracula\n\
+             bar_slot=pinned\n\
+             ui_theme=\n\
+             app_exclude_names=Foo\n\
+             app_exclude_names=Bar\n",
+        );
+        let pairs: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|entry| (entry.key.as_str(), entry.value.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("bar_slot", "pinned"),
+                ("ui_theme", ""),
+                ("app_exclude_names", "Bar"),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_config_edits_replaces_last_effective_line_and_drops_earlier_duplicates() {
+        let edited = apply_config_edits(
+            "ui_theme=dracula\n# keep comment\nbar_slot=none\nui_theme=nord\n",
+            &[ConfigUpdate {
+                key: "ui_theme".into(),
+                value: "solarized".into(),
+            }],
+            &["bar_slot".into()],
+        );
+        assert_eq!(edited, "# keep comment\nui_theme=solarized\n");
+    }
+
+    #[test]
+    fn write_and_reset_config_to_are_atomic_and_update_last_effective_value() {
+        let dir = std::env::temp_dir().join(format!(
+            "talaria-config-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "ui_theme=old\nbar_slot=pinned\nui_theme=newer\n").unwrap();
+
+        write_config_to(
+            &path,
+            &[ConfigUpdate {
+                key: "ui_theme".into(),
+                value: "fresh".into(),
+            }],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "bar_slot=pinned\nui_theme=fresh\n"
+        );
+
+        reset_config_to(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            default_config_contents()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

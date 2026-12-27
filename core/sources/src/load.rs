@@ -16,6 +16,8 @@ use crate::def::{Block, inferred, parse_file};
 pub const SOURCES_DIR_ENV: &str = "TALARIA_SOURCES_DIR";
 /// The same, for the directory apps install their manifests into.
 pub const CONNECTORS_DIR_ENV: &str = "TALARIA_CONNECTORS_DIR";
+/// Overrides the root for all Talaria data.
+pub const DATA_DIR_ENV: &str = "TALARIA_DATA_DIR";
 
 const SOURCES_DIR_NAME: &str = "sources";
 const CONNECTORS_DIR_NAME: &str = "connectors";
@@ -42,8 +44,27 @@ pub struct Loaded {
     pub problems: Vec<Problem>,
 }
 
-/// Default Talaria data directory for this home.
+pub fn overridden_data_dir() -> Option<PathBuf> {
+    parse_data_dir_override(env::var_os(DATA_DIR_ENV))
+}
+
+fn parse_data_dir_override(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let raw = raw?;
+    if let Some(text) = raw.to_str() {
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    } else {
+        (!raw.is_empty()).then(|| PathBuf::from(raw))
+    }
+}
+
+/// Talaria data directory, honoring an explicit data root.
 pub fn data_dir(home: &Path) -> PathBuf {
+    overridden_data_dir().unwrap_or_else(|| default_data_dir(home))
+}
+
+/// The normal Talaria data directory for this home.
+pub fn default_data_dir(home: &Path) -> PathBuf {
     // Callers can resolve data for an explicit home, such as a test
     // fixture. LOCALAPPDATA belongs only to the current user's home.
     let current_home = ["USERPROFILE", "HOME"]
@@ -51,7 +72,10 @@ pub fn data_dir(home: &Path) -> PathBuf {
         .filter_map(|key| env::var(key).ok())
         .find(|value| !value.trim().is_empty());
     env::var_os("LOCALAPPDATA")
-        .filter(|path| !path.is_empty() && current_home.as_deref().map(Path::new) == Some(home))
+        .filter(|path| {
+            !path.to_string_lossy().trim().is_empty()
+                && current_home.as_deref().map(Path::new) == Some(home)
+        })
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join("AppData").join("Local"))
         .join("Talaria")
@@ -652,6 +676,19 @@ mod tests {
         assert_eq!(
             sources_dir(Path::new("/home/u")),
             data_dir(Path::new("/home/u")).join(SOURCES_DIR_NAME)
+        );
+    }
+
+    #[test]
+    fn data_dir_override_trims_whitespace_and_ignores_blank() {
+        assert_eq!(parse_data_dir_override(None), None);
+        assert_eq!(
+            parse_data_dir_override(Some(std::ffi::OsString::from("   "))),
+            None
+        );
+        assert_eq!(
+            parse_data_dir_override(Some(std::ffi::OsString::from("  D:\\tmp\\talaria  "))),
+            Some(PathBuf::from("D:\\tmp\\talaria"))
         );
     }
 }

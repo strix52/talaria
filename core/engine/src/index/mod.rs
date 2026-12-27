@@ -27,7 +27,7 @@ pub(super) const SETTINGS_CANDIDATE_ID_PREFIX: &str = CandidateIdKind::PREFIX_SE
 
 pub struct CandidateDiscoveryStream {
     pub rx: mpsc::Receiver<Candidate>,
-    producer_handle: thread::JoinHandle<()>,
+    producer_handle: thread::JoinHandle<Result<Vec<String>, String>>,
 }
 
 pub fn discover_candidates_stream(config: &RuntimeConfig) -> CandidateDiscoveryStream {
@@ -48,7 +48,7 @@ pub fn discover_candidates_stream_scoped(
             let files_config = config.clone();
             let files_tx = tx.clone();
             Some(thread::spawn(move || {
-                files::discover_local_files_and_folders(&files_config, files_tx);
+                files::discover_local_files_and_folders(&files_config, files_tx)
             }))
         } else {
             None
@@ -65,10 +65,11 @@ pub fn discover_candidates_stream_scoped(
         }
         drop(tx);
 
-        if let Some(handle) = files_handle
-            && let Err(err) = handle.join()
-        {
-            eprintln!("look index: file worker panicked: {err:?}");
+        match files_handle {
+            Some(handle) => handle
+                .join()
+                .map_err(|err| format!("file worker panicked: {err:?}")),
+            None => Ok(Vec::new()),
         }
     });
 
@@ -79,14 +80,18 @@ pub fn discover_candidates_stream_scoped(
 }
 
 impl CandidateDiscoveryStream {
-    pub fn into_parts(self) -> (mpsc::Receiver<Candidate>, thread::JoinHandle<()>) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        mpsc::Receiver<Candidate>,
+        thread::JoinHandle<Result<Vec<String>, String>>,
+    ) {
         (self.rx, self.producer_handle)
     }
 
     pub fn finish(self) {
-        if let Err(err) = self.producer_handle.join() {
-            eprintln!("look index: producer worker panicked: {err:?}");
-        }
+        drop(self.rx);
+        let _ = finish_discovery(self.producer_handle);
     }
 }
 
@@ -101,9 +106,20 @@ pub fn discover_candidates(config: &RuntimeConfig) -> Vec<Candidate> {
         }
     }
 
-    if let Err(err) = producer_handle.join() {
-        eprintln!("look index: producer worker panicked: {err:?}");
-    }
+    let _ = finish_discovery(producer_handle);
 
     out
+}
+
+pub(super) fn finish_discovery(
+    producer: thread::JoinHandle<Result<Vec<String>, String>>,
+) -> Result<Vec<String>, String> {
+    let result = producer
+        .join()
+        .map_err(|err| format!("index producer panicked: {err:?}"))
+        .and_then(|result| result);
+    if let Err(err) = &result {
+        eprintln!("look index: {err}");
+    }
+    result
 }

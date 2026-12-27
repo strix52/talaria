@@ -1,5 +1,9 @@
 # Watcher / Index-Refresh Performance Report
 
+This report records the previous non-recursive watcher. Talaria now uses a recursive watcher and applies file events incrementally. The numbers below describe only the old policy.
+
+For current Windows measurements, use the [GPUI measurement setup](../../apps/linows/gpui/README.md#measuring) and a disposable indexed folder. Record the time from summon to the first frame and from query input to results. Repeat while creating, renaming, and deleting files in the disposable folder. Compare the event-to-result delay and the query latency with and without the file activity. Record the build, folder size, and event rate with the results.
+
 Measured against the changes that landed in `apps/linows/backend/src/state.rs` and `core/engine/src/lib.rs` (scoped bootstrap, non-recursive file watches, noise filter, off-thread reindex, cooldown gate, RAII slot guard).
 
 Three benches drive every number in this report. They live in a separate `tools/perf` crate - not part of the app, not in `dev-dependencies` of any shipped crate. Zero impact on the shipped binary.

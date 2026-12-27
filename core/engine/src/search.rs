@@ -1,4 +1,3 @@
-use crate::QueryEngine;
 use crate::config::*;
 use crate::query::ParsedQuery;
 use crate::scoring::{
@@ -6,6 +5,7 @@ use crate::scoring::{
     looks_like_settings_query, path_depth_penalty, path_match_score, push_top_k,
     query_kind_penalty_with_settings_flag,
 };
+use crate::{IndexedCandidate, QueryEngine};
 use look_indexing::{Candidate, CandidateIdKind, CandidateKind};
 use look_matching::{fuzzy_quality_bonus_prepared, fuzzy_score_prepared, prepare_query};
 use look_ranking::rank_score;
@@ -84,11 +84,10 @@ impl QuickFiles {
     }
 
     /// Whether plain search may score `candidate` at all.
-    fn admits(&self, candidate: &Candidate) -> bool {
-        if !is_walker_row(candidate) {
+    fn admits(&self, candidate: &IndexedCandidate) -> bool {
+        let Some(path) = &candidate.walker_path else {
             return true;
-        }
-        let path = comparable_path(&candidate.path);
+        };
         self.roots
             .iter()
             .any(|root| path.starts_with(root.as_str()))
@@ -111,7 +110,7 @@ pub(crate) fn is_walker_row(candidate: &Candidate) -> bool {
         && !QueryEngine::is_source_row(candidate)
 }
 
-fn comparable_path(path: &str) -> String {
+pub(super) fn comparable_path(path: &str) -> String {
     path.replace('\\', "/").to_lowercase()
 }
 
@@ -467,7 +466,7 @@ impl QueryEngine {
 
         for (idx, candidate) in self.candidates.iter().enumerate() {
             if !Self::passes(candidate, kind_filter, scope)
-                || quick.is_some_and(|quick| !quick.admits(&candidate.candidate))
+                || quick.is_some_and(|quick| !quick.admits(candidate))
             {
                 continue;
             }
@@ -1041,8 +1040,16 @@ mod tests {
             ..RuntimeConfig::default()
         };
         let quick = QuickFiles::from_config(&config);
-        let file = |path: &str| Candidate::new("file:x", CandidateKind::File, "x", path);
+        let names = Default::default();
+        let file = |path: &str| {
+            crate::IndexedCandidate::new(
+                Candidate::new("file:x", CandidateKind::File, "x", path),
+                &names,
+            )
+        };
         assert!(quick.admits(&file("C:\\Users\\u\\OneDrive\\Desktop\\x.txt")));
+        assert!(quick.admits(&file("c:/USERS/u/onedrive/desktop/x.txt")));
+        assert!(!quick.admits(&file("C:/Users/u/OneDrive/Desktop Backup/x.txt")));
         assert!(!quick.admits(&file("C:\\Users\\u\\Documents\\x.txt")));
         // A row that is no file is never held back.
         let app = Candidate::new(
@@ -1051,7 +1058,7 @@ mod tests {
             "x",
             "C:\\Users\\u\\Documents\\x.lnk",
         );
-        assert!(quick.admits(&app));
+        assert!(quick.admits(&crate::IndexedCandidate::new(app, &names)));
 
         let off = RuntimeConfig {
             quick_search_files: false,

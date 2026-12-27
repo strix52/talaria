@@ -463,8 +463,13 @@ static PRESETS: LazyLock<Vec<Preset>> = LazyLock::new(presets);
 /// `id`'s preset, the default's for an unknown id. System is built from
 /// what Windows says now.
 fn preset(id: &str) -> Cow<'static, Preset> {
+    let look = (id == SYSTEM_THEME).then(system_look).flatten();
+    preset_with_look(id, look)
+}
+
+fn preset_with_look(id: &str, look: Option<SystemLook>) -> Cow<'static, Preset> {
     if id == SYSTEM_THEME {
-        return Cow::Owned(system_preset(system_look()));
+        return Cow::Owned(system_preset(look));
     }
     Cow::Borrowed(
         PRESETS
@@ -779,12 +784,21 @@ impl Theme {
     /// Resolve every token from a key set: the file's, or the settings
     /// screen's working copy while a slider moves.
     pub fn from_entries(entries: &HashMap<String, String>) -> Self {
+        let id = entries
+            .get("ui_theme")
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_THEME);
+        let look = (id == SYSTEM_THEME).then(system_look).flatten();
+        Self::from_entries_with_look(entries, look)
+    }
+
+    fn from_entries_with_look(entries: &HashMap<String, String>, look: Option<SystemLook>) -> Self {
         let get = |key: &str| entries.get(key).map(String::as_str);
         let num =
             |key: &str, fallback: f32| get(key).and_then(|v| v.parse().ok()).unwrap_or(fallback);
 
         let id = get("ui_theme").unwrap_or(DEFAULT_THEME);
-        let preset = preset(id);
+        let preset = preset_with_look(id, look);
         let [tint_op, font_op, border_op] = preset.opacities.unwrap_or([
             DEFAULT_TINT_OPACITY,
             DEFAULT_FONT_OPACITY,
@@ -1241,6 +1255,15 @@ mod tests {
         theme(&pairs)
     }
 
+    fn glass_with_look(pairs: &[(&str, &str)], look: Option<SystemLook>) -> Theme {
+        let mut entries: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        entries.insert(BG_IMAGE_KEY.to_string(), "C:/pics/wall.png".to_string());
+        Theme::from_entries_with_look(&entries, look)
+    }
+
     const PRESET_IDS: [&str; 9] = [
         "glass",
         "catppuccin",
@@ -1445,8 +1468,12 @@ mod tests {
             )
         };
         assert_eq!(floor(preset.accent), floor(text));
-        *SYSTEM_LOOK.write().unwrap() = Some(navy);
-        assert!(glass(&[("ui_theme", SYSTEM_THEME)]).card_face().alpha <= 0.7);
+        assert!(
+            glass_with_look(&[("ui_theme", SYSTEM_THEME)], Some(navy))
+                .card_face()
+                .alpha
+                <= 0.7
+        );
     }
 
     #[test]
@@ -1471,8 +1498,7 @@ mod tests {
     #[test]
     fn the_system_theme_reads_in_light_and_dark() {
         for look in [BLUE_DARK, BLUE_LIGHT, YELLOW_LIGHT] {
-            *SYSTEM_LOOK.write().unwrap() = Some(look);
-            let th = glass(&[("ui_theme", SYSTEM_THEME)]);
+            let th = glass_with_look(&[("ui_theme", SYSTEM_THEME)], Some(look));
             assert_eq!(luminance(th.tint) > 0.5, look.light);
             let face = th.card_face();
             assert!(

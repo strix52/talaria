@@ -572,6 +572,7 @@ fn apply(command: Command, cx: &mut App) {
 }
 
 fn main() {
+    linows_backend::startup::setup_isolated_data();
     host::set_app_id();
     host::attach_console();
     crash::install_panic_hook();
@@ -603,11 +604,6 @@ fn main() {
         _ => "toggle".to_owned(),
     };
 
-    linows_backend::startup::import_look_data();
-    #[cfg(debug_assertions)]
-    linows_backend::startup::setup_dev_env();
-    linows_backend::startup::sync_integrations();
-
     let start_hidden = std::env::args().any(|a| a == linows_backend::autostart::HIDDEN_ARG);
     let (tx, rx) = async_channel::unbounded();
     let shell = Shell {
@@ -628,6 +624,13 @@ fn main() {
         Err(err) => eprintln!("control socket: {err}"),
         Ok(()) => {}
     }
+    if let Err(err) = linows_backend::startup::import_look_data() {
+        crash::report_fatal(&format!(
+            "Could not import the Look database. Close Look, then restart Talaria to try again.\n\n{err}"
+        ));
+        std::process::exit(1);
+    }
+    linows_backend::startup::sync_integrations();
     host::detach_console();
     state().start_bootstrap();
     // Off the startup path: it reads directories and spawns processes.
@@ -644,6 +647,18 @@ fn main() {
             cx.set_quit_mode(QuitMode::Explicit);
             fonts::register_bundled(cx);
             cx.set_global(shell.clone());
+            cx.on_app_quit(|cx| {
+                if let Some(view) = launcher(cx) {
+                    view.update(cx, |launcher, cx| {
+                        if !launcher.leave_command(cx) {
+                            eprintln!("Could not save pending edits during shutdown");
+                        }
+                    });
+                }
+                let flush = bg::blocking(linows_backend::search::flush_usage_writes);
+                async move { flush.get().await }
+            })
+            .detach();
             cx.spawn(async move |cx| {
                 while let Ok(command) = rx.recv().await {
                     cx.update(|cx| apply(command, cx));
@@ -664,4 +679,5 @@ fn main() {
                 }
             }
         });
+    linows_backend::search::flush_usage_writes();
 }
