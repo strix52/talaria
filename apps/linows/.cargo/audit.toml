@@ -4,5 +4,10 @@
 # wayland-rs has no release or master commit on quick-xml
 # >=0.41 yet.
 # Drop these ignores once wayland-rs moves to quick-xml >=0.41.
+#
+# RUSTSEC-2026-0724 (zbus <6.9.0) enters via ashpd in gpui_ce_linux, the Linux
+# half of gpui-ce. The lockfile includes it, but the Windows dependency graph
+# does not. No compatible 5.x release has the fix.
+# Drop this ignore once gpui-ce moves to zbus >=6.9.
 [advisories]
-ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]
+ignore = ["RUSTSEC-2026-0194", "RUSTSEC-2026-0195", "RUSTSEC-2026-0724"]
