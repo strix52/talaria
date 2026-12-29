@@ -92,8 +92,8 @@ struct IndexedCandidate {
 #[derive(Default)]
 pub struct QueryEngine {
     candidates: Vec<IndexedCandidate>,
-    // Parallel to candidates, so the typo check scans only masks first.
-    typo_masks: Vec<u64>,
+    // Parallel to candidates, so text and typo checks can scan masks first.
+    search_masks: Vec<u64>,
     search_aliases: HashMap<String, Vec<String>>,
     /// Per-block score offset from a declared `bias`, keyed by block id. Kept
     /// beside the candidates rather than on them: the bias belongs to the
@@ -129,7 +129,10 @@ impl QueryEngine {
             .into_iter()
             .map(|candidate| IndexedCandidate::new(candidate, &block_names))
             .collect();
-        let typo_masks = candidates.iter().map(IndexedCandidate::typo_mask).collect();
+        let search_masks = candidates
+            .iter()
+            .map(IndexedCandidate::search_mask)
+            .collect();
         let mut search_aliases = config.search_aliases.clone();
         // A block's `aliases` are extra words that should find its rows. They
         // point at the block name, which every one of its rows carries in its
@@ -176,7 +179,7 @@ impl QueryEngine {
 
         Self {
             candidates,
-            typo_masks,
+            search_masks,
             search_aliases,
             source_biases,
             arg_rows,
@@ -608,12 +611,12 @@ impl QueryEngine {
                     row.use_count = old.use_count;
                     row.last_used_at_unix_s = old.last_used_at_unix_s;
                     let row = IndexedCandidate::new(row, &no_blocks);
-                    self.typo_masks[index] = row.typo_mask();
+                    self.search_masks[index] = row.search_mask();
                     self.candidates[index] = row;
                 }
                 None => {
                     let row = IndexedCandidate::new(row, &no_blocks);
-                    self.typo_masks.push(row.typo_mask());
+                    self.search_masks.push(row.search_mask());
                     self.candidates.push(row);
                 }
             }
@@ -680,7 +683,7 @@ impl QueryEngine {
     fn remove_candidate(&mut self, index: usize) {
         let last = (self.candidates.len() - 1) as u32;
         self.candidates.swap_remove(index);
-        self.typo_masks.swap_remove(index);
+        self.search_masks.swap_remove(index);
         let index = index as u32;
         self.arg_rows.retain(|_, row| *row != index);
         for row in self.arg_rows.values_mut() {
@@ -795,13 +798,26 @@ impl IndexedCandidate {
         }
     }
 
-    fn typo_mask(&self) -> u64 {
+    fn search_mask(&self) -> u64 {
         if self.walker_path.is_some() {
-            0
+            let title = search_letters(&self.title_search);
+            let subtitle = self.subtitle_search.as_deref().map_or(0, search_letters);
+            // Walker rows have no keyword or typo matches. Leave the typo
+            // initials (upper half) empty and reuse the lower half for text.
+            u64::from(title | subtitle)
         } else {
-            look_matching::typo_title_mask(&self.title_search)
+            let mask = look_matching::typo_title_mask(&self.title_search);
+            // An empty title has no initials. Still admit every text query.
+            if mask == 0 { u64::from(u32::MAX) } else { mask }
         }
     }
+}
+
+fn search_letters(normalized: &str) -> u32 {
+    normalized
+        .bytes()
+        .filter(u8::is_ascii_lowercase)
+        .fold(0, |mask, byte| mask | 1 << (byte - b'a'))
 }
 
 /// Selects which discovery sources `bootstrap_sqlite_scoped` should re-walk.

@@ -5,7 +5,7 @@ use crate::scoring::{
     kind_bias, looks_like_settings_query, path_depth_penalty, path_match_score, push_top_k,
     query_kind_penalty_with_settings_flag,
 };
-use crate::{IndexedCandidate, QueryEngine};
+use crate::{IndexedCandidate, QueryEngine, search_letters};
 use look_indexing::{Candidate, CandidateIdKind, CandidateKind};
 use look_matching::{
     PreparedQuery, TypoMatch, fuzzy_quality_bonus_prepared, fuzzy_score_prepared, prepare_query,
@@ -451,7 +451,7 @@ impl QueryEngine {
         if !normalized_query.contains('/')
             && let Some(filter) = prepared_query.typo_filter()
         {
-            for (idx, &mask) in self.typo_masks.iter().enumerate() {
+            for (idx, &mask) in self.search_masks.iter().enumerate() {
                 if !filter.admits(mask) {
                     continue;
                 }
@@ -493,6 +493,11 @@ impl QueryEngine {
         // folder of matching files cannot crowd every app out of `top`.
         let mut files_top = BinaryHeap::new();
         let has_path_hint = normalized_query.contains('/');
+        let query_letters = if has_path_hint {
+            0
+        } else {
+            u64::from(search_letters(normalized_query))
+        };
         let contains_terms = contains_query_terms(normalized_query);
         // Query-level flag reused across all candidates in this search pass.
         let settings_query = looks_like_settings_query(normalized_query);
@@ -508,7 +513,11 @@ impl QueryEngine {
             self.pick_boosts(normalized_query, now_unix_s)
         };
 
-        for (idx, candidate) in self.candidates.iter().enumerate() {
+        for (idx, &mask) in self.search_masks.iter().enumerate() {
+            if mask >> 32 == 0 && mask & query_letters != query_letters {
+                continue;
+            }
+            let candidate = &self.candidates[idx];
             if !Self::passes(candidate, kind_filter, scope)
                 || quick.is_some_and(|quick| !quick.admits(candidate))
             {
@@ -883,8 +892,184 @@ fn location_folder(loc: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::{QUICK_FILE_LIMIT, QueryEngine, QuickFiles};
-    use crate::config::RuntimeConfig;
+    use crate::{FileChanges, config::RuntimeConfig};
     use look_indexing::{Candidate, CandidateKind};
+
+    #[test]
+    fn file_fingerprints_preserve_results_and_follow_file_changes() {
+        let mut config = RuntimeConfig::default();
+        config
+            .search_aliases
+            .insert("shortcut".into(), vec!["terminal".into()]);
+        config
+            .search_aliases
+            .insert("switchboard".into(), vec!["aurorawork".into()]);
+        let mut report = Candidate::new(
+            "file:/desktop/report.txt",
+            CandidateKind::File,
+            "Café Quartz Report.txt",
+            "/desktop/report.txt",
+        );
+        report.subtitle = Some("Ledger".into());
+        let mut terminal = Candidate::new("app:terminal", CandidateKind::App, "", "");
+        terminal.subtitle = Some("Terminal".into());
+        let mut engine = QueryEngine::new_with_config(
+            vec![
+                report.clone(),
+                Candidate::new(
+                    "file:/desktop/vault/deep/clients/data.txt",
+                    CandidateKind::File,
+                    "Data.txt",
+                    "/desktop/vault/deep/clients/data.txt",
+                ),
+                terminal,
+                Candidate::new("app:opencode", CandidateKind::App, "OpenCode", ""),
+                Candidate::new("src:aurorawork:alpha", CandidateKind::Action, "Alpha", ""),
+                Candidate::new(
+                    "folder:/archive/tokyo",
+                    CandidateKind::Folder,
+                    "東京ＡＢ",
+                    "/archive/tokyo",
+                ),
+            ],
+            &config,
+        );
+        for query in ["ledger", "quasar"] {
+            engine.record_query_pick_in_memory(query, &report.id, now() + 60);
+        }
+        let quick = QuickFiles::from_roots(&["/desktop"]);
+        let queries = [
+            "",
+            " ",
+            "r",
+            "z",
+            ".",
+            "CAFe",
+            "cafe\u{301}",
+            "LEDGER",
+            "crr",
+            "quartz ledger",
+            "ledger quartz",
+            "quartz\u{2003}ledger",
+            "東京",
+            "東京ab",
+            "東京z",
+            "f\"CAFE",
+            "d\"東京",
+            "a\"shortcut",
+            "r\"(?i)quartz",
+            "rc\"Quartz",
+            ":files ledger",
+            "/vault/clients/",
+            "/desktop//vault/data",
+            "quasar",
+            "shortcut",
+            "switchboard",
+            "aurorawork",
+            "opnecode",
+            "opemcode",
+            "quartz/ledger",
+            "Renamed",
+            "Zephyr",
+        ];
+        for (query, id) in [
+            ("CAFe", &*report.id),
+            ("ledger", &*report.id),
+            ("quartz ledger", &*report.id),
+            (
+                "/vault/clients/",
+                "file:/desktop/vault/deep/clients/data.txt",
+            ),
+            ("東京ab", "folder:/archive/tokyo"),
+            ("shortcut", "app:terminal"),
+            ("switchboard", "src:aurorawork:alpha"),
+            ("aurorawork", "src:aurorawork:alpha"),
+            ("opnecode", "app:opencode"),
+        ] {
+            assert!(
+                engine
+                    .search_scored(query, 20)
+                    .iter()
+                    .any(|(row, _)| &*row.id == id),
+                "{query:?} should find {id}"
+            );
+        }
+        assert!(engine.search_scored("quasar", 20).is_empty());
+        assert_file_fingerprint_parity(&mut engine, &quick, &queries);
+
+        report.title = "Renamed.txt".into();
+        report.subtitle = None;
+        engine.apply_file_changes(&FileChanges {
+            rows: vec![
+                report,
+                Candidate::new(
+                    "file:/desktop/new.txt",
+                    CandidateKind::File,
+                    "Zephyr.txt",
+                    "/desktop/new.txt",
+                ),
+            ],
+            ..Default::default()
+        });
+        assert_file_fingerprint_parity(&mut engine, &quick, &queries);
+        engine.apply_file_changes(&FileChanges {
+            gone: vec!["/desktop/report.txt".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            &*engine.search_scored("Zephyr", 20)[0].0.id,
+            "file:/desktop/new.txt"
+        );
+        assert!(engine.search_scored("Renamed", 20).is_empty());
+        assert_file_fingerprint_parity(&mut engine, &quick, &queries);
+    }
+
+    fn assert_file_fingerprint_parity(
+        engine: &mut QueryEngine,
+        quick: &QuickFiles,
+        queries: &[&str],
+    ) {
+        let masks = engine.search_masks.clone();
+        assert_eq!(
+            masks,
+            engine
+                .candidates
+                .iter()
+                .map(super::IndexedCandidate::search_mask)
+                .collect::<Vec<_>>()
+        );
+        let results = |engine: &QueryEngine, query, quick| {
+            engine
+                .search_ranked(query, 20, quick)
+                .into_iter()
+                .map(|(row, score)| (row.id, score))
+                .collect::<Vec<_>>()
+        };
+        let filtered: Vec<_> = queries
+            .iter()
+            .map(|&query| {
+                (
+                    results(engine, query, None),
+                    results(engine, query, Some(quick)),
+                )
+            })
+            .collect();
+        // Admit all text rows while keeping the original typo checks.
+        for mask in &mut engine.search_masks {
+            if *mask >> 32 == 0 {
+                *mask = u64::from(u32::MAX);
+            }
+        }
+        for (&query, (scored, quick_scored)) in queries.iter().zip(filtered) {
+            assert_eq!(scored, results(engine, query, None), "{query:?}");
+            assert_eq!(
+                quick_scored,
+                results(engine, query, Some(quick)),
+                "quick {query:?}"
+            );
+        }
+        engine.search_masks = masks;
+    }
 
     fn typo_engine() -> QueryEngine {
         let mut shared = Candidate::new(
