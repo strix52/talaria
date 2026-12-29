@@ -22,6 +22,42 @@ Type an arithmetic expression such as `sqrt(16)` or a unit conversion such as
 Press **Enter** to copy the answer. Type `speed` or `:speed` and press **Enter** to run the speed test.
 The dashboard shows live download, upload, ping and jitter. Use <kbd>Ctrl</kbd>+<kbd>C</kbd> to copy a finished result.
 
+## Clipboard history
+
+Clipboard history is off until you turn it on. Type `:clip`, press **Enter** to
+open it, then press **Enter** again to turn it on. You can also use
+**Settings > Advanced > Clipboard history**.
+
+To paste several screenshots into a chat:
+
+1. Take the screenshots.
+2. Click the text box, open Talaria and press Ctrl+Shift+V.
+3. Press Ctrl+3 to mark the newest three images.
+4. Press **Enter**. Talaria closes and pastes them, oldest first.
+
+| Key | Action |
+| --- | --- |
+| Enter | Paste the selected clip, or all marked clips. Images go as files |
+| Ctrl+Shift+I | Paste images as pictures, one after another, for apps such as Word or Paint |
+| Ctrl+P | Mark or unmark the selected clip |
+| Shift+Up or Shift+Down | Mark a run of clips |
+| Ctrl+1 through Ctrl+9 | Mark that many of the newest images |
+| Ctrl+C | Copy without pasting |
+| Ctrl+Delete | Delete the selected or marked clips |
+| Ctrl+Shift+Delete | Delete the whole history, after you confirm |
+| Ctrl+S | Pause or resume keeping new copies |
+| Esc | Clear the marks, then go back to search |
+
+You can also Ctrl-click or Shift-click to mark, and double-click to paste.
+
+Clips stay on your PC, in the `clipboard/` folder and the database in the data
+directory. They are **not encrypted**. Talaria deletes them after 30 days and
+keeps at most 200 images or 200 MB of images. It skips very large copies and
+copies that an app marks as private, as most password managers do. Copies from
+an app that does not mark them are kept, so pause the history first if you copy
+a secret from one. Turning the history off stops new clips and does not delete
+the old ones.
+
 ## Notes
 
 Type `:note` and press **Enter**. Click a note tab to open it. The editor wraps

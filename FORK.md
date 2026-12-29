@@ -17,7 +17,7 @@ at commit `3aec137` and resolve conflicts by hand.
 - Todo and Pomodoro
 - Translation and dictionary
 - Process search (`ps"`)
-- Clipboard history (`c"`, `ci"`)
+- Look's clipboard history (`c"`, `ci"`); `:clip` replaces it
 - Running-apps strip
 - Tile screen, split layout, weather, Now Playing, and quick toggles
 
@@ -55,6 +55,7 @@ too; take only the Windows parts of a commit.
 ## Added in Talaria
 
 - Notes pad (`:note`)
+- Clipboard history for text and images, with multi-paste (`:clip`)
 - Power commands (`:lock`, `:sleep`, `:hibernate`, `:signout`, `:restart`, `:shutdown`)
 - Bundled OpenMono Kinky mono font, under the SIL Open Font License
 - Apps-first quick search: plain search lists apps, shortcuts, settings and

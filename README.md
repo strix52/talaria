@@ -84,6 +84,7 @@ Type a command's name in search, or start with `:`.
 | --- | --- |
 | `:speed` | Live ping, jitter, download and upload results, with estimates for calls and streaming |
 | `:note` | Up to five plain-text notes that save as you type |
+| `:clip` | Clipboard history: find copied text and images, and paste several at once. Off until you turn it on |
 | `:calc` | Calculator |
 | `:sys` | System information |
 | `:shell` | Run a shell command |
@@ -106,6 +107,21 @@ Type a command's name in search, or start with `:`.
 | <kbd>Esc</kbd> | Save and go back to search |
 
 `:note buy milk` adds a note without opening the pad. Empty notes are removed when you leave them.
+
+</details>
+
+<details>
+<summary><b>Clipboard history keys</b></summary>
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> | Open clipboard history from the search bar |
+| <kbd>Ctrl</kbd>+<kbd>1</kbd> … <kbd>Ctrl</kbd>+<kbd>9</kbd> | Mark that many of the newest images |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> or <kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd> | Mark a clip, or a run of clips |
+| <kbd>Enter</kbd> | Paste the marked clips, oldest first |
+| <kbd>Ctrl</kbd>+<kbd>Delete</kbd> | Delete the marked clips |
+
+The [user guide](docs/user-guide.md#clipboard-history) has the other keys and what is stored.
 
 </details>
 

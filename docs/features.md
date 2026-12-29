@@ -18,6 +18,14 @@
   volume, area, speed, time, and data size) in search or the calculator panel.
   Type `speed` to open the live speed test dashboard.
 
+## Clipboard history
+
+- Off by default. Turn it on in **Settings > Advanced**, or type `:clip` and
+  press Enter twice.
+- Keeps copied text and images for 30 days. Mark several and paste them in one
+  step, in the order you copied them. See the
+  [clipboard history keys](user-guide.md#clipboard-history).
+
 ## Notes
 
 - Type `:note` and press Enter to open the notes pad. Type `:note <text>` to
