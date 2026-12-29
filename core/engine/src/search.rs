@@ -576,13 +576,25 @@ impl QueryEngine {
             .flatten()
             .max();
 
-            // Keep literal matches and aliases ahead of corrections even when
-            // usage or source bias outweighs their original score difference.
-            let strong = TYPOS && (contains_score.is_some() || alias_score.is_some());
+            // Learned: picked before after typing this (or a related) query.
+            let pick_boost = pick_boosts.get(&(idx as u32)).copied().unwrap_or(0);
+            // Keep literal matches, a source's typed name and aliases ahead of
+            // corrections even when usage or source bias outweighs their
+            // original score difference.
+            let literal = TYPOS
+                && (contains_score.is_some()
+                    || alias_score.is_some()
+                    || candidate
+                        .keywords_search
+                        .as_deref()
+                        .is_some_and(|keywords| keywords.contains(normalized_query)));
+            // A picked row competes with those on score, as it does without
+            // corrections, so a correction never undoes what was learned.
+            let strong = literal || (TYPOS && pick_boost > 0);
             let typo_score = if TYPOS {
                 typos
                     .next_if(|&(index, _)| index == idx)
-                    .filter(|_| !strong)
+                    .filter(|_| !literal)
                     .map(|(_, typo)| match typo {
                         TypoMatch::Title => 1_100,
                         TypoMatch::Word => 1_025,
@@ -605,8 +617,7 @@ impl QueryEngine {
                 // Reuse precomputed query kind to keep this hot loop allocation-free.
                 + query_kind_penalty_with_settings_flag(settings_query, &candidate.candidate)
                 + path_depth_penalty(&candidate.candidate)
-                // Learned: picked before after typing this (or a related) query.
-                + pick_boosts.get(&(idx as u32)).copied().unwrap_or(0);
+                + pick_boost;
             let scored = ScoredMatch::new(idx as u32, final_score, &candidate.candidate.title);
             if quick.is_some() && is_walker_row(&candidate.candidate) {
                 push_top_k(&mut files_top, scored, QUICK_FILE_POOL);
@@ -935,7 +946,7 @@ mod tests {
     }
 
     #[test]
-    fn one_typo_ranks_below_a_configured_alias_and_respects_picks() {
+    fn one_typo_ranks_below_a_configured_alias_unless_picked() {
         let mut config = RuntimeConfig::default();
         config
             .search_aliases
@@ -957,7 +968,37 @@ mod tests {
         }
         let results = engine.search_scored("opnecode", 10);
         let titles: Vec<_> = results.iter().map(|(row, _)| row.title.as_ref()).collect();
-        assert_eq!(titles, ["Terminal", "OpenCode UI", "OpenCode"]);
+        assert_eq!(titles, ["OpenCode UI", "Terminal", "OpenCode"]);
+    }
+
+    #[test]
+    fn one_pick_still_beats_a_typo_match_nobody_picked() {
+        let mut engine = typo_engine();
+        engine.record_query_pick_in_memory("opnecode", "setting:shared", now());
+        let results = engine.search_quick("opnecode", 10, &QuickFiles::default());
+        assert_eq!(results[0].0.id.as_ref(), "setting:shared");
+        assert_eq!(results[1].0.id.as_ref(), "app:opencode");
+    }
+
+    #[test]
+    fn one_typo_ranks_below_the_rows_of_a_source_typed_by_name() {
+        let engine = QueryEngine::new(vec![
+            Candidate::new(
+                "app:project",
+                CandidateKind::App,
+                "Project",
+                "/apps/project",
+            ),
+            Candidate::new(
+                "src:projects:alpha",
+                CandidateKind::Folder,
+                "Alpha",
+                "/code/alpha",
+            ),
+        ]);
+        let results = engine.search_quick("projects", 10, &QuickFiles::default());
+        let titles: Vec<_> = results.iter().map(|(row, _)| row.title.as_ref()).collect();
+        assert_eq!(titles, ["Alpha", "Project"]);
     }
 
     #[test]
