@@ -11,7 +11,9 @@
   a file manager, or move it to the Trash.
 - Launch a new instance of an app with **Ctrl+N**. Use **Ctrl+K** to see
   actions for the current selection.
-- Evaluate arithmetic in search or open the calculator panel. Type `speed` to open the live speed test dashboard.
+- Evaluate arithmetic and unit conversions (length, mass, temperature, US
+  volume, area, speed, time, and data size) in search or the calculator panel.
+  Type `speed` to open the live speed test dashboard.
 
 ## Notes
 

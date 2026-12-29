@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 use std::f64::consts;
 
+mod units;
+
 /// Factorials above this overflow f64.
 const MAX_FACTORIAL: u64 = 170;
 
@@ -44,6 +46,9 @@ enum Aliases {
 
 /// Evaluate an expression into its display and clipboard forms.
 pub fn eval(expr: &str) -> Result<Calculation, String> {
+    if let Some(calc) = units::try_convert(expr) {
+        return Ok(calc);
+    }
     let value = eval_value(expr)?;
     Ok(Calculation {
         display: format_display(value),
@@ -56,6 +61,9 @@ pub fn eval(expr: &str) -> Result<Calculation, String> {
 /// enough to run on every keystroke without a debounce.
 pub fn eval_query(query: &str) -> Option<Calculation> {
     let expr = normalize(query);
+    if let Some(calc) = units::try_convert(expr) {
+        return Some(calc);
+    }
     is_math(expr).then(|| eval(expr).ok())?
 }
 
@@ -602,6 +610,7 @@ fn format_number(v: f64, group: bool) -> String {
     let s = s.trim_end_matches('0').trim_end_matches('.');
     match s.split_once('.') {
         Some((int, dec)) if group => format!("{}.{}", group_digits(int), dec),
+        None if group => group_digits(s),
         _ => s.to_string(),
     }
 }
