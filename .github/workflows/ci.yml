@@ -48,6 +48,8 @@ jobs:
               - '.github/workflows/ci.yml'
             core_bench:
               - 'core/**'
+              - 'scripts/compare-search-bench.py'
+              - '.github/workflows/ci.yml'
             # "!(*.md)" is an extglob inside ONE pattern - every file under
             # apps/linows/ that is not markdown - so editing README.md or
             # BUILDING.md no longer fires these builds.
@@ -110,14 +112,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
 
+      # The checkout is the PR merge commit, so its first parent is the exact
+      # base it was merged onto. The event's base.sha can be older than that.
       - name: Checkout base commit
         if: github.event_name == 'pull_request'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: _base
-          persist-credentials: false
+        run: git worktree add --detach _base "HEAD^1"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -139,10 +140,17 @@ jobs:
           $env:CARGO_TARGET_DIR = $targetDir
 
           cargo build --locked --release --manifest-path core/Cargo.toml -p look-engine --example search_bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item (Join-Path $targetDir 'release/examples/search_bench.exe') (Join-Path $env:RUNNER_TEMP 'search_bench_head.exe')
 
           if ($env:EVENT_NAME -eq 'pull_request' -and (Test-Path '_base/core/engine/examples/search_bench.rs')) {
             cargo build --locked --release --manifest-path _base/core/Cargo.toml -p look-engine --example search_bench
+            # Both builds share one target folder, so a failed base build would
+            # leave the head binary there and compare it with itself.
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output '::warning::The base benchmark did not build; reporting head only.'
+              exit 0
+            }
             Copy-Item (Join-Path $targetDir 'release/examples/search_bench.exe') (Join-Path $env:RUNNER_TEMP 'search_bench_base.exe')
           }
 
