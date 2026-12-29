@@ -13,7 +13,7 @@ use look_matching::{
 };
 use look_ranking::rank_score;
 use regex::RegexBuilder;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RERANK_POOL_MULTIPLIER: usize = 4;
@@ -130,6 +130,84 @@ fn with_files(mut ranked: Vec<(u32, i64)>, files: Vec<(u32, i64)>) -> Vec<(u32, 
 fn top_limit(mut ranked: Vec<(u32, i64)>, limit: usize) -> Vec<(u32, i64)> {
     ranked.truncate(limit);
     ranked
+}
+
+/// Score contributions for one indexed result in launcher quick search.
+#[derive(Debug)]
+pub struct ExplainedMatch<'a> {
+    pub candidate: &'a Candidate,
+    pub score: i64,
+    pub tier: &'static str,
+    pub text_match: &'static str,
+    pub base: i64,
+    pub ranking: i64,
+    pub kind_bias: i64,
+    pub source_bias: i64,
+    pub query_kind_penalty: i64,
+    pub path_depth_penalty: i64,
+    pub pick_boost: i64,
+    pub rerank_bonus: i64,
+    pub quick_file_adjustment: i64,
+}
+
+struct TextQuery<'a> {
+    prepared: PreparedQuery<'a>,
+    has_path_hint: bool,
+    query_letters: u64,
+    contains_terms: Vec<&'a str>,
+    settings_query: bool,
+    alias_terms: Option<&'a Vec<String>>,
+    pick_boosts: HashMap<u32, i64>,
+}
+
+impl TextQuery<'_> {
+    #[inline]
+    fn admits_mask(&self, mask: u64) -> bool {
+        mask >> 32 != 0 || mask & self.query_letters == self.query_letters
+    }
+
+    #[inline]
+    fn pick_boost(&self, idx: usize) -> i64 {
+        self.pick_boosts.get(&(idx as u32)).copied().unwrap_or(0)
+    }
+}
+
+struct TextMatches([Option<i64>; 6]);
+
+impl TextMatches {
+    #[inline]
+    fn base(&self) -> Option<i64> {
+        self.0.into_iter().flatten().max()
+    }
+
+    #[inline]
+    fn literal(&self, candidate: &IndexedCandidate, query: &str) -> bool {
+        self.0[2].is_some()
+            || self.0[4].is_some()
+            || candidate
+                .keywords_search
+                .as_deref()
+                .is_some_and(|keywords| keywords.contains(query))
+    }
+
+    fn winner(&self, score: i64) -> &'static str {
+        const LABELS: [&str; 6] = ["title", "subtitle", "contains", "path", "alias", "keywords"];
+        // max() chooses the last tied match.
+        let index = self
+            .0
+            .iter()
+            .rposition(|part| *part == Some(score))
+            .unwrap();
+        LABELS[index]
+    }
+}
+
+fn typo_base(typo: TypoMatch) -> i64 {
+    match typo {
+        TypoMatch::Title => 1_100,
+        TypoMatch::Word => 1_025,
+        TypoMatch::Prefix => 950,
+    }
 }
 
 impl QueryEngine {
@@ -446,9 +524,51 @@ impl QueryEngine {
         quick: Option<&QuickFiles>,
         limit: usize,
     ) -> Vec<(u32, i64)> {
-        let prepared_query = prepare_query(normalized_query);
+        let query = self.text_query(normalized_query, kind_filter);
+        let typos = self.text_typos(&query, kind_filter, scope);
+        self.rank_text_query(&query, kind_filter, scope, quick, limit, &typos)
+            .0
+    }
+
+    fn text_query<'a>(
+        &'a self,
+        normalized_query: &'a str,
+        kind_filter: Option<&CandidateKind>,
+    ) -> TextQuery<'a> {
+        let has_path_hint = normalized_query.contains('/');
+        TextQuery {
+            prepared: prepare_query(normalized_query),
+            has_path_hint,
+            query_letters: if has_path_hint {
+                0
+            } else {
+                u64::from(search_letters(normalized_query))
+            },
+            contains_terms: contains_query_terms(normalized_query),
+            settings_query: looks_like_settings_query(normalized_query),
+            alias_terms: self.alias_terms_for_query(normalized_query, kind_filter),
+            pick_boosts: if self.query_picks.is_empty() {
+                Default::default()
+            } else {
+                let now_unix_s = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                self.pick_boosts(normalized_query, now_unix_s)
+            },
+        }
+    }
+
+    fn text_typos(
+        &self,
+        query: &TextQuery<'_>,
+        kind_filter: Option<&CandidateKind>,
+        scope: Option<&str>,
+    ) -> Vec<(usize, TypoMatch)> {
+        let prepared_query = &query.prepared;
+        let normalized_query = prepared_query.raw();
         let mut typos = Vec::new();
-        if !normalized_query.contains('/')
+        if !query.has_path_hint
             && let Some(filter) = prepared_query.typo_filter()
         {
             for (idx, &mask) in self.search_masks.iter().enumerate() {
@@ -458,63 +578,55 @@ impl QueryEngine {
                 let candidate = &self.candidates[idx];
                 if Self::passes(candidate, kind_filter, scope)
                     && !candidate.title_search.contains(normalized_query)
-                    && let Some(typo) =
-                        typo_match_prepared(&prepared_query, &candidate.title_search)
+                    && let Some(typo) = typo_match_prepared(prepared_query, &candidate.title_search)
                 {
                     typos.push((idx, typo));
                 }
             }
         }
 
+        typos
+    }
+
+    fn rank_text_query(
+        &self,
+        query: &TextQuery<'_>,
+        kind_filter: Option<&CandidateKind>,
+        scope: Option<&str>,
+        quick: Option<&QuickFiles>,
+        limit: usize,
+        typos: &[(usize, TypoMatch)],
+    ) -> (Vec<(u32, i64)>, bool) {
         // Keep typo scoring out of the main loop for queries without corrections.
         if typos.is_empty() {
-            self.score_text_query::<false>(&prepared_query, kind_filter, scope, quick, limit, typos)
+            self.score_text_query::<false>(query, kind_filter, scope, quick, limit, typos)
         } else {
-            self.score_text_query::<true>(&prepared_query, kind_filter, scope, quick, limit, typos)
+            self.score_text_query::<true>(query, kind_filter, scope, quick, limit, typos)
         }
     }
 
     fn score_text_query<const TYPOS: bool>(
         &self,
-        prepared_query: &PreparedQuery<'_>,
+        query: &TextQuery<'_>,
         kind_filter: Option<&CandidateKind>,
         scope: Option<&str>,
         quick: Option<&QuickFiles>,
         limit: usize,
-        typos: Vec<(usize, TypoMatch)>,
-    ) -> Vec<(u32, i64)> {
+        typos: &[(usize, TypoMatch)],
+    ) -> (Vec<(u32, i64)>, bool) {
         // Stage 1: fast retrieval over all candidates into a bounded top-K pool.
-        let normalized_query = prepared_query.raw();
-        let mut typos = typos.into_iter().peekable();
+        let normalized_query = query.prepared.raw();
+        let mut typos = typos.iter().copied().peekable();
         let mut top = BinaryHeap::new();
         let mut strong_top = BinaryHeap::new();
         let mut typo_top = BinaryHeap::new();
         // Quick search keeps the walker's rows in a pool of their own, so a
         // folder of matching files cannot crowd every app out of `top`.
         let mut files_top = BinaryHeap::new();
-        let has_path_hint = normalized_query.contains('/');
-        let query_letters = if has_path_hint {
-            0
-        } else {
-            u64::from(search_letters(normalized_query))
-        };
-        let contains_terms = contains_query_terms(normalized_query);
-        // Query-level flag reused across all candidates in this search pass.
-        let settings_query = looks_like_settings_query(normalized_query);
         let pool_limit = (limit.saturating_mul(RERANK_POOL_MULTIPLIER)).max(RERANK_TOP_N);
-        let alias_terms = self.alias_terms_for_query(normalized_query, kind_filter);
-        let pick_boosts = if self.query_picks.is_empty() {
-            Default::default()
-        } else {
-            let now_unix_s = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            self.pick_boosts(normalized_query, now_unix_s)
-        };
 
         for (idx, &mask) in self.search_masks.iter().enumerate() {
-            if mask >> 32 == 0 && mask & query_letters != query_letters {
+            if !query.admits_mask(mask) {
                 continue;
             }
             let candidate = &self.candidates[idx];
@@ -523,92 +635,19 @@ impl QueryEngine {
             {
                 continue;
             }
-            // Use precomputed normalized strings from IndexedCandidate.
-            // This avoids normalize_for_search allocations in the hot loop.
-            let title_score = fuzzy_score_prepared(prepared_query, &candidate.title_search);
-            // Settings subtitles carry the pane's aliases, and they used to be
-            // scored only for settings-shaped queries. That left every alias
-            // unreachable otherwise: `wifi` could not find Wi-Fi, because the
-            // title normalizes to `wi-fi` and only the alias spells it joined.
-            // The penalty in `query_kind_penalty_with_settings_flag` is what
-            // keeps panes off unrelated queries, so the suppression only ever
-            // cost reachability. The regex path never had it either.
-            let subtitle_search = candidate.subtitle_search.as_deref();
-            let subtitle_score = subtitle_search
-                .as_ref()
-                .and_then(|subtitle| fuzzy_score_prepared(prepared_query, subtitle))
-                .map(|value| value / 2);
-            let contains_score = contains_match_score(
-                normalized_query,
-                &contains_terms,
-                &candidate.title_search,
-                subtitle_search,
-            );
-            // Scored like a subtitle, and for the same reason: it says where the
-            // row came from, not what the row is.
-            let keywords_score = candidate
-                .keywords_search
-                .as_deref()
-                .and_then(|keywords| fuzzy_score_prepared(prepared_query, keywords))
-                .map(|value| value / 2);
-            let path_score = if has_path_hint {
-                path_match_score(normalized_query, &candidate.path_search)
-            } else {
-                None
-            };
-            let alias_score = alias_terms.and_then(|terms| {
-                if candidate.candidate.kind == CandidateKind::App {
-                    // Alias boosts are app-only to avoid distorting file/folder
-                    // ranking.
-                    return Self::alias_match_score(
-                        terms,
-                        &candidate.title_search,
-                        subtitle_search,
-                    );
-                }
-                // Except for a block's own rows, which is what a declared
-                // `aliases` names. It reaches them through their keywords, so no
-                // file's text is involved and no file's ranking moves.
-                let keywords = candidate.keywords_search.as_deref()?;
-                Self::alias_match_score(terms, keywords, None)
-            });
-
-            let base = [
-                title_score,
-                subtitle_score,
-                contains_score,
-                path_score,
-                alias_score,
-                keywords_score,
-            ]
-            .into_iter()
-            .flatten()
-            .max();
-
+            let matches = Self::text_matches(query, candidate);
+            let base = matches.base();
             // Learned: picked before after typing this (or a related) query.
-            let pick_boost = pick_boosts.get(&(idx as u32)).copied().unwrap_or(0);
-            // Keep literal matches, a source's typed name and aliases ahead of
-            // corrections even when usage or source bias outweighs their
-            // original score difference.
-            let literal = TYPOS
-                && (contains_score.is_some()
-                    || alias_score.is_some()
-                    || candidate
-                        .keywords_search
-                        .as_deref()
-                        .is_some_and(|keywords| keywords.contains(normalized_query)));
-            // A picked row competes with those on score, as it does without
-            // corrections, so a correction never undoes what was learned.
+            let pick_boost = query.pick_boost(idx);
+            // Keep literal matches and learned picks ahead of corrections, even
+            // when usage or source bias outweighs their text score difference.
+            let literal = TYPOS && matches.literal(candidate, normalized_query);
             let strong = literal || (TYPOS && pick_boost > 0);
             let typo_score = if TYPOS {
                 typos
                     .next_if(|&(index, _)| index == idx)
                     .filter(|_| !literal)
-                    .map(|(_, typo)| match typo {
-                        TypoMatch::Title => 1_100,
-                        TypoMatch::Word => 1_025,
-                        TypoMatch::Prefix => 950,
-                    })
+                    .map(|(_, typo)| typo_base(typo))
             } else {
                 None
             };
@@ -616,17 +655,14 @@ impl QueryEngine {
                 continue;
             };
 
-            let final_score = rank_score(
+            let ranked = rank_score(
                 base,
                 normalized_query,
                 &candidate.candidate,
                 &candidate.title_search,
-            ) + kind_bias(&candidate.candidate)
-                + self.source_bias(&candidate.candidate)
-                // Reuse precomputed query kind to keep this hot loop allocation-free.
-                + query_kind_penalty_with_settings_flag(settings_query, &candidate.candidate)
-                + path_depth_penalty(&candidate.candidate)
-                + pick_boost;
+            );
+            let [kind, source, query_kind, depth] = self.text_biases(query, &candidate.candidate);
+            let final_score = ranked + kind + source + query_kind + depth + pick_boost;
             let scored = ScoredMatch::new(idx as u32, final_score, &candidate.candidate.title);
             if quick.is_some() && is_walker_row(&candidate.candidate) {
                 push_top_k(&mut files_top, scored, QUICK_FILE_POOL);
@@ -647,18 +683,87 @@ impl QueryEngine {
                 top.pop();
             }
             let mut ranked = finalize_top_k(top);
-            self.rerank_text_matches(prepared_query, &mut ranked, RERANK_TOP_N);
-            return with_files(top_limit(ranked, limit), files);
+            self.rerank_text_matches(&query.prepared, &mut ranked, RERANK_TOP_N);
+            return (with_files(top_limit(ranked, limit), files), false);
         }
 
         let mut ranked = finalize_top_k(strong_top);
-        self.rerank_text_matches(prepared_query, &mut ranked, RERANK_TOP_N);
+        self.rerank_text_matches(&query.prepared, &mut ranked, RERANK_TOP_N);
         let remaining = RERANK_TOP_N.saturating_sub(ranked.len());
         ranked.extend(finalize_top_k(typo_top));
         let mut loose = finalize_top_k(top);
-        self.rerank_text_matches(prepared_query, &mut loose, remaining);
+        self.rerank_text_matches(&query.prepared, &mut loose, remaining);
         ranked.extend(loose);
-        with_files(top_limit(ranked, limit), files)
+        (with_files(top_limit(ranked, limit), files), true)
+    }
+
+    #[inline]
+    fn text_matches(query: &TextQuery<'_>, candidate: &IndexedCandidate) -> TextMatches {
+        let normalized_query = query.prepared.raw();
+        // Use precomputed normalized strings from IndexedCandidate.
+        // This avoids normalize_for_search allocations in the hot loop.
+        let title_score = fuzzy_score_prepared(&query.prepared, &candidate.title_search);
+        // Settings subtitles carry the pane's aliases, and they used to be
+        // scored only for settings-shaped queries. That left every alias
+        // unreachable otherwise: `wifi` could not find Wi-Fi, because the
+        // title normalizes to `wi-fi` and only the alias spells it joined.
+        // The penalty in `query_kind_penalty_with_settings_flag` is what
+        // keeps panes off unrelated queries, so the suppression only ever
+        // cost reachability. The regex path never had it either.
+        let subtitle_search = candidate.subtitle_search.as_deref();
+        let subtitle_score = subtitle_search
+            .as_ref()
+            .and_then(|subtitle| fuzzy_score_prepared(&query.prepared, subtitle))
+            .map(|value| value / 2);
+        let contains_score = contains_match_score(
+            normalized_query,
+            &query.contains_terms,
+            &candidate.title_search,
+            subtitle_search,
+        );
+        // Scored like a subtitle, and for the same reason: it says where the
+        // row came from, not what the row is.
+        let keywords_score = candidate
+            .keywords_search
+            .as_deref()
+            .and_then(|keywords| fuzzy_score_prepared(&query.prepared, keywords))
+            .map(|value| value / 2);
+        let path_score = if query.has_path_hint {
+            path_match_score(normalized_query, &candidate.path_search)
+        } else {
+            None
+        };
+        let alias_score = query.alias_terms.and_then(|terms| {
+            if candidate.candidate.kind == CandidateKind::App {
+                // Alias boosts are app-only to avoid distorting file/folder
+                // ranking.
+                return Self::alias_match_score(terms, &candidate.title_search, subtitle_search);
+            }
+            // Except for a block's own rows, which is what a declared
+            // `aliases` names. It reaches them through their keywords, so no
+            // file's text is involved and no file's ranking moves.
+            let keywords = candidate.keywords_search.as_deref()?;
+            Self::alias_match_score(terms, keywords, None)
+        });
+
+        TextMatches([
+            title_score,
+            subtitle_score,
+            contains_score,
+            path_score,
+            alias_score,
+            keywords_score,
+        ])
+    }
+
+    #[inline]
+    fn text_biases(&self, query: &TextQuery<'_>, candidate: &Candidate) -> [i64; 4] {
+        [
+            kind_bias(candidate),
+            self.source_bias(candidate),
+            query_kind_penalty_with_settings_flag(query.settings_query, candidate),
+            path_depth_penalty(candidate),
+        ]
     }
 
     fn rerank_text_matches(
@@ -776,15 +881,9 @@ impl QueryEngine {
 
         // Shadowed rows go first, so a dropped file leaves its place to the
         // next file; then the files go last, after any pinned row too.
-        let indices = self.drop_source_shadowed(indices);
-        let indices = match quick {
-            Some(_) => self.files_last(indices, limit),
-            None => indices,
-        };
-
         // Materialize Candidates only for the final top-K - the hot scoring loop
         // kept everything as (index, score) pairs to avoid per-push clones.
-        top_limit(indices, limit)
+        self.finish_ranked(indices, limit, quick.is_some())
             .into_iter()
             .map(|(idx, score)| {
                 let mut candidate = self.candidates[idx as usize].candidate.clone();
@@ -799,6 +898,135 @@ impl QueryEngine {
                 (candidate, score)
             })
             .collect()
+    }
+
+    /// Explain the first `count` indexed rows from plain search at the live
+    /// search `limit`. The limit affects the rerank pool and the file cap.
+    pub fn explain_quick(
+        &self,
+        input: &str,
+        limit: usize,
+        count: usize,
+        files: &QuickFiles,
+    ) -> Result<Vec<ExplainedMatch<'_>>, &'static str> {
+        let parsed = ParsedQuery::from_input(input);
+        if parsed.is_regex {
+            return Err("This query takes the regex search path.");
+        }
+        if parsed.is_recent {
+            return Err("This query takes the recent files path.");
+        }
+        if parsed.kind_filter.is_some() {
+            return Err("This query takes a filtered search path.");
+        }
+        if self.scoped(input).is_some() || self.arg_row(input).is_some() {
+            return Err("This query takes a source scope or argument path.");
+        }
+        if parsed.normalized_query.is_empty() {
+            return Err("Enter a nonempty search query.");
+        }
+        if limit == 0 || count == 0 {
+            return Ok(Vec::new());
+        }
+
+        let query = self.text_query(&parsed.normalized_query, None);
+        let typos = self.text_typos(&query, None, None);
+        let (indices, tiered) = self.rank_text_query(
+            &query,
+            None,
+            None,
+            Some(files),
+            limit.saturating_mul(SHADOW_OVERFETCH),
+            &typos,
+        );
+        // The scoring loop walks the corrections in index order. If a row
+        // fails admission before next_if, that correction stays at the head.
+        let admitted_typos = typos
+            .iter()
+            .position(|&(idx, _)| {
+                !query.admits_mask(self.search_masks[idx]) || !files.admits(&self.candidates[idx])
+            })
+            .unwrap_or(typos.len());
+        let typos = &typos[..admitted_typos];
+
+        self.finish_ranked(indices, limit, true)
+            .into_iter()
+            .take(count)
+            .map(|(idx, score)| {
+                let indexed = &self.candidates[idx as usize];
+                let candidate = &indexed.candidate;
+                let normalized = query.prepared.raw();
+                let matches = Self::text_matches(&query, indexed);
+                let literal = matches.literal(indexed, normalized);
+                let typo = typos
+                    .binary_search_by_key(&(idx as usize), |&(index, _)| index)
+                    .ok()
+                    .filter(|_| !literal)
+                    .map(|at| typo_base(typos[at].1));
+                let (text_match, base) = if let Some(base) = typo {
+                    ("typo", base)
+                } else {
+                    let base = matches.base().ok_or("Could not explain the text score.")?;
+                    (matches.winner(base), base)
+                };
+                let pick_boost = query.pick_boost(idx as usize);
+                let is_file = is_walker_row(candidate);
+                let tier = if is_file {
+                    "quick file"
+                } else if tiered && (literal || pick_boost > 0) {
+                    "strong"
+                } else if typo.is_some() {
+                    "typo"
+                } else {
+                    "ordinary"
+                };
+                let ranked = rank_score(base, normalized, candidate, &indexed.title_search);
+                let [
+                    kind_bias,
+                    source_bias,
+                    query_kind_penalty,
+                    path_depth_penalty,
+                ] = self.text_biases(&query, candidate);
+                // Quick files skip stage 2 and can only lose points in files_last.
+                // For other rows, only stage 2 can change the first-stage score.
+                let adjustment = score
+                    - (ranked
+                        + kind_bias
+                        + source_bias
+                        + query_kind_penalty
+                        + path_depth_penalty
+                        + pick_boost);
+                Ok(ExplainedMatch {
+                    candidate,
+                    score,
+                    tier,
+                    text_match,
+                    base,
+                    ranking: ranked - base,
+                    kind_bias,
+                    source_bias,
+                    query_kind_penalty,
+                    path_depth_penalty,
+                    pick_boost,
+                    rerank_bonus: if is_file { 0 } else { adjustment },
+                    quick_file_adjustment: if is_file { adjustment } else { 0 },
+                })
+            })
+            .collect()
+    }
+
+    fn finish_ranked(
+        &self,
+        indices: Vec<(u32, i64)>,
+        limit: usize,
+        quick: bool,
+    ) -> Vec<(u32, i64)> {
+        let indices = self.drop_source_shadowed(indices);
+        if quick {
+            top_limit(self.files_last(indices, limit), limit)
+        } else {
+            top_limit(indices, limit)
+        }
     }
 
     /// A folder source pointed inside a scan root produces a row for a path the
@@ -1355,6 +1583,97 @@ mod tests {
 
     fn quick_files() -> QuickFiles {
         QuickFiles::from_roots(&["C:\\Users\\u\\Desktop", "C:/Users/u/Downloads"])
+    }
+
+    #[test]
+    fn explanations_match_launcher_order_and_scores() {
+        let files = quick_files();
+        let mut config = RuntimeConfig::default();
+        config
+            .search_aliases
+            .insert("opnecode".into(), vec!["terminal".into()]);
+        let mut engine = QueryEngine::new_with_config(
+            vec![
+                Candidate::new("app:terminal", CandidateKind::App, "Terminal", ""),
+                Candidate::new("app:opencode", CandidateKind::App, "OpenCode", ""),
+                Candidate::new("app:opencode-ui", CandidateKind::App, "OpenCode UI", ""),
+                Candidate::new("app:tools", CandidateKind::App, "Opnecode Tools", ""),
+                Candidate::new(
+                    "app:report-builder",
+                    CandidateKind::App,
+                    "Report Builder",
+                    "C:/Programs/Report Builder.lnk",
+                ),
+                Candidate::new("app:budget", CandidateKind::App, "Budget Report", ""),
+                Candidate::new(
+                    "file:report",
+                    CandidateKind::File,
+                    "Report",
+                    "C:/Users/u/Downloads/Report.txt",
+                ),
+                Candidate::new(
+                    "file:docs",
+                    CandidateKind::File,
+                    "Report",
+                    "C:/Users/u/Documents/Report.txt",
+                ),
+            ],
+            &config,
+        );
+        // Use a future timestamp so decay cannot change between the two passes.
+        engine.record_query_pick_in_memory("opnecode", "app:opencode-ui", i64::MAX);
+
+        for (query, expected_match, expected_tier) in [
+            ("terminal", "title", "ordinary"),
+            ("opnecode", "alias", "strong"),
+            ("opnecode", "typo", "typo"),
+            ("report builder", "title", "ordinary"),
+            ("downloads/report", "path", "quick file"),
+            ("report", "title", "quick file"),
+        ] {
+            let ranked = engine.search_quick(query, 40, &files);
+            let explained = engine.explain_quick(query, 40, 10, &files).unwrap();
+            assert_eq!(explained.len(), ranked.len().min(10), "{query}");
+            assert!(
+                explained
+                    .iter()
+                    .any(|row| row.text_match == expected_match && row.tier == expected_tier),
+                "{query}: {explained:?}"
+            );
+            for (row, (candidate, score)) in explained.iter().zip(ranked) {
+                assert_eq!(
+                    (&row.candidate.id, row.score),
+                    (&candidate.id, score),
+                    "{query}"
+                );
+                assert_eq!(
+                    row.base
+                        + row.ranking
+                        + row.kind_bias
+                        + row.source_bias
+                        + row.query_kind_penalty
+                        + row.path_depth_penalty
+                        + row.pick_boost
+                        + row.rerank_bonus
+                        + row.quick_file_adjustment,
+                    score,
+                    "{query}: {row:?}",
+                );
+            }
+            if query == "opnecode" {
+                assert!(explained.iter().any(|row| row.pick_boost == 500));
+            }
+            if query == "report" {
+                assert!(explained.iter().any(|row| row.quick_file_adjustment < 0));
+                assert!(explained.iter().any(|row| row.rerank_bonus > 0));
+            }
+        }
+        for query in ["", "a\"report", "r\"report", "rc\"report", ":files report"] {
+            assert!(
+                engine.explain_quick(query, 40, 10, &files).is_err(),
+                "{query}"
+            );
+        }
     }
 
     #[test]

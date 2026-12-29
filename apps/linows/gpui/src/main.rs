@@ -577,12 +577,20 @@ fn main() {
     host::attach_console();
     crash::install_panic_hook();
 
+    let launch = engine_modes::parse_args(std::env::args().skip(1));
+    if let engine_modes::Launch::Explain { text } = &launch {
+        if let Err(err) = query::explain(text) {
+            eprintln!("talaria: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("talaria {}", linows_backend::APP_VERSION);
         return;
     }
 
-    let launch = engine_modes::parse_args(std::env::args().skip(1));
     match &launch {
         engine_modes::Launch::ListModes => {
             print!("{}", engine_modes::list_text());

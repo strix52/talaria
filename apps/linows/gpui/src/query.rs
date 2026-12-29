@@ -5,6 +5,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use linows_backend::look_engine::{QueryEngine, QuickFiles, config::RuntimeConfig};
+use linows_backend::look_storage::SqliteStore;
 use linows_backend::{calc, files, search, weburl};
 
 use crate::modes::{self, Mode};
@@ -14,6 +16,66 @@ use crate::{actions, blocks, state};
 /// The engine's cap; the list scrolls past the first screenful.
 const SEARCH_LIMIT: u32 = 40;
 const RECENT_URL_LIMIT: u32 = 5;
+
+pub fn explain(query: &str) -> Result<(), String> {
+    if query.trim().is_empty() {
+        return Err("Enter a nonempty query. Usage: talaria --explain \"<query>\"".into());
+    }
+    if Mode::of(query).0.is_menu() || crate::commands::inline_command(query).is_some() {
+        return Err("This query takes a launcher menu or command path.".into());
+    }
+
+    let path = linows_backend::state::default_db_path();
+    if !path.try_exists().map_err(|err| err.to_string())? {
+        return Err(format!("No saved search index at {}.", path.display()));
+    }
+    let (candidates, picks) = SqliteStore::read_search_index(&path).map_err(|err| {
+        format!(
+            "Could not read the search index at {}: {err}",
+            path.display()
+        )
+    })?;
+    if candidates.is_empty() {
+        return Err(format!(
+            "The saved search index at {} is empty.",
+            path.display()
+        ));
+    }
+    let config = RuntimeConfig::load_read_only();
+    let files = QuickFiles::from_config(&config);
+    let mut engine = QueryEngine::new_with_config(candidates, &config);
+    engine.load_query_picks(&picks);
+    let matches = engine.explain_quick(query, SEARCH_LIMIT as usize, 10, &files)?;
+
+    println!("Launcher quick search for {query:?} (saved index, indexed rows only)");
+    if matches.is_empty() {
+        println!("No indexed matches.");
+    }
+    for (index, row) in matches.iter().enumerate() {
+        println!(
+            "{}. {} [{}]  score={}  tier={}",
+            index + 1,
+            row.candidate.title,
+            row.candidate.id,
+            row.score,
+            row.tier,
+        );
+        println!(
+            "   {}={:+} ranking={:+} kind={:+} source={:+} query-kind={:+} path-depth={:+} pick={:+} rerank={:+} quick-file={:+}",
+            row.text_match,
+            row.base,
+            row.ranking,
+            row.kind_bias,
+            row.source_bias,
+            row.query_kind_penalty,
+            row.path_depth_penalty,
+            row.pick_boost,
+            row.rerank_bonus,
+            row.quick_file_adjustment,
+        );
+    }
+    Ok(())
+}
 
 /// The home folders the search pins, read once: they do not move while the
 /// launcher runs.

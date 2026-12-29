@@ -1,5 +1,5 @@
 use look_indexing::{Candidate, CandidateKind};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::path::Path;
@@ -299,6 +299,17 @@ impl SqliteStore {
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Read the saved ranking inputs from one SQLite snapshot without migrating.
+    pub fn read_search_index(
+        path: impl AsRef<Path>,
+    ) -> StorageResult<(Vec<Candidate>, Vec<QueryPick>)> {
+        let store = Self {
+            conn: Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+        };
+        let _snapshot = store.conn.unchecked_transaction()?;
+        Ok((store.load_candidates(None)?, store.load_query_picks()?))
     }
 
     pub fn open_in_memory() -> StorageResult<Self> {

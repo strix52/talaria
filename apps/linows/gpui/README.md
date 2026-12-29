@@ -15,6 +15,8 @@ cargo run --locked --manifest-path apps/linows/Cargo.toml -- --hidden
 `talaria --toggle` and `talaria reload-config` talk to the running
 instance over its local control endpoint. See the
 [developer guide](../../../DEVELOPMENT.md) for dev builds.
+`talaria --explain "<query>"` shows the first 10 indexed results and their score
+parts for plain launcher search. It reads the saved index and exits.
 
 ## Measuring
 
