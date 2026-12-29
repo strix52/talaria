@@ -57,17 +57,18 @@ pub const INPUT_PADDING_Y: f32 = 14.0;
 pub const TOP_ROW_HEIGHT: f32 = 26.0;
 pub const SEARCH_GAP: f32 = 10.0;
 pub const SEARCH_ICON: f32 = 16.0;
-pub const ROW_HEIGHT: f32 = 48.0;
+pub const ROW_HEIGHT: f32 = 36.0;
 pub const ROW_PADDING_X: f32 = 10.0;
-pub const ROW_SPACING: f32 = 4.0;
-/// A row and the gap under it, the uniform list's item: macOS stacks its
-/// rows 4 apart and the webview gives each a 4 px margin.
+pub const ROW_SPACING: f32 = 2.0;
+pub const ROW_GAP: f32 = 8.0;
+pub const ROW_NOTE_GAP: f32 = 8.0;
+/// A row and the gap under it, the uniform list's item at the default font size.
 pub const ROW_PITCH: f32 = ROW_HEIGHT + ROW_SPACING;
-/// The hairline between rows: `.result-row::after`, the divider colour at
-/// this opacity, hidden under the selection and after the last row.
-pub const ROW_DIVIDER_H: f32 = 1.0;
-const ROW_DIVIDER_OPACITY: f32 = 0.8;
-pub const ICON_CHIP: f32 = 28.0;
+/// Line height factor and vertical padding used to grow a row when a larger
+/// font size would otherwise clip inside [`ROW_HEIGHT`].
+const ROW_FONT_LINE_HEIGHT: f32 = 1.4;
+const ROW_PADDING_Y: f32 = 6.0;
+pub const ICON_CHIP: f32 = 24.0;
 pub const CHIP_PADDING_Y: f32 = 1.0;
 pub const CARET_WIDTH: f32 = 1.5;
 /// Caret height as a share of the font size.
@@ -132,7 +133,7 @@ const GLASS_FAINT_CONTRAST: f32 = 3.0;
 const GLASS_ACCENT_CONTRAST: f32 = 3.0;
 /// The bar at the selected row's leading edge, Windows 11's list indicator.
 pub const SELECTION_BAR_W: f32 = 3.0;
-pub const SELECTION_BAR_H: f32 = 18.0;
+pub const SELECTION_BAR_H: f32 = 16.0;
 /// The search field's selected text: the accent, washed.
 const TEXT_SELECTION_ALPHA: f32 = 0.22;
 /// A key chip's fill, the text colour washed: the 3% control fill left the
@@ -932,12 +933,18 @@ impl Theme {
         self.inner_gap > 0.0
     }
 
-    /// The classic panel's hairline (`--divider-color`): the selection
-    /// colour, fainter.
-    /// The hairline under a result row.
-    pub fn row_divider(&self) -> Rgba {
-        let divider = self.divider();
-        veil(divider, divider.alpha * ROW_DIVIDER_OPACITY)
+    /// Row height for the active font size: [`ROW_HEIGHT`] at default and
+    /// smaller sizes, growing in even pixels so large fonts never clip.
+    pub fn row_height(&self) -> f32 {
+        let needed = (self.font_size * ROW_FONT_LINE_HEIGHT + 2.0 * ROW_PADDING_Y).ceil();
+        let even = (needed / 2.0).ceil() * 2.0;
+        ROW_HEIGHT.max(even)
+    }
+
+    /// A row and the gap under it, the single source for the list item,
+    /// selection pill position and scroll-follow maths.
+    pub fn row_pitch(&self) -> f32 {
+        ROW_PITCH + (self.row_height() - ROW_HEIGHT)
     }
 
     /// A key chip in the shortcuts list.
@@ -950,6 +957,8 @@ impl Theme {
         veil(self.accent, TEXT_SELECTION_ALPHA)
     }
 
+    /// The classic panel's hairline (`--divider-color`): the selection
+    /// colour, fainter.
     pub fn divider(&self) -> Rgba {
         let c = self.selection_fill;
         Rgba::new(c.color.red, c.color.green, c.color.blue, DIVIDER_ALPHA)
@@ -1622,5 +1631,42 @@ mod tests {
         assert_eq!(get(PLACEHOLDER_KEY), Some("Find it"));
         assert_eq!(get(BG_IMAGE_KEY), Some("/pics/a#1.png"));
         assert_eq!(get("layout"), None);
+    }
+
+    #[test]
+    fn list_spacing_stays_on_an_even_scale() {
+        for size in [
+            ROW_HEIGHT,
+            ROW_SPACING,
+            ROW_PITCH,
+            ROW_PADDING_X,
+            ROW_GAP,
+            ROW_NOTE_GAP,
+            ROW_INSET,
+            ICON_CHIP,
+            SELECTION_BAR_H,
+        ] {
+            assert_eq!(size % 2.0, 0.0, "{size} is not on the 2 px scale");
+        }
+        assert_eq!(ROW_PITCH, ROW_HEIGHT + ROW_SPACING);
+        const { assert!(ICON_CHIP < ROW_HEIGHT) };
+        const { assert!(SELECTION_BAR_H < ROW_HEIGHT) };
+    }
+
+    #[test]
+    fn row_height_keeps_floor_and_grows_for_large_fonts() {
+        let small = theme(&[("ui_font_size", "10")]);
+        assert_eq!(small.row_height(), ROW_HEIGHT);
+        assert_eq!(small.row_pitch(), ROW_PITCH);
+
+        let default = theme(&[]);
+        assert_eq!(default.row_height(), ROW_HEIGHT);
+        assert_eq!(default.row_pitch(), ROW_PITCH);
+
+        let large = theme(&[("ui_font_size", "28")]);
+        assert!(large.row_height() > ROW_HEIGHT);
+        assert_eq!(large.row_height() % 2.0, 0.0);
+        assert!(large.row_height() >= 28.0 * ROW_FONT_LINE_HEIGHT + 2.0 * ROW_PADDING_Y);
+        assert_eq!(large.row_pitch(), large.row_height() + ROW_SPACING);
     }
 }

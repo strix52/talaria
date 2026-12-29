@@ -213,5 +213,6 @@ pub fn check(th: &Theme) -> impl IntoElement {
     svg()
         .path(glyphs::CHECK)
         .size(px(theme::SEARCH_ICON))
+        .flex_shrink_0()
         .text_color(th.accent)
 }

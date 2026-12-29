@@ -61,16 +61,8 @@ pub const SLIDE_MAX_STAGGER_MS: u64 = 100;
 pub const PLACEHOLDER_SHIFT: f32 = 20.0;
 pub const STRIP_SHIFT: f32 = -18.0;
 
-/// The selection pill's glide between rows, and the row's parts with it.
+/// The selection pill's glide between rows.
 pub const GLIDE_MS: u64 = 300;
-/// The selected row's text sits this much to the right, the macOS
-/// `titleShift`, riding the same glide.
-pub const TITLE_SHIFT: f32 = 4.0;
-/// The icon slides this much the other way on the same glide, the row
-/// opening around the selection. macOS zooms the icon instead; here a
-/// bitmap is sampled afresh at every fractional size, with no mipmaps,
-/// and the shimmer read as a shake, so no row icon zooms.
-pub const ICON_SHIFT: f32 = 2.0;
 
 pub const RESULTS_IN_MS: u64 = 140;
 pub const RESULTS_IN_RISE: f32 = 6.0;
