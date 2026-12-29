@@ -7,6 +7,9 @@
 - Use `a"`, `f"`, or `d"` to scope the query, `r"` for regex, and `rc"` for recent files and folders.
 - Ranking uses text matches, recency, and the results you choose for each
   query.
+- App and command search accepts one typo, so `notepda` finds Notepad.
+- Run `talaria --explain "<query>"` in a terminal to see how the first 10
+  indexed results of a plain search were scored.
 - Open a result, copy its path, paste it into the previous app, reveal it in
   a file manager, or move it to the Trash.
 - Launch a new instance of an app with **Ctrl+N**. Use **Ctrl+K** to see
