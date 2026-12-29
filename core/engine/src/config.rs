@@ -215,10 +215,22 @@ impl RuntimeConfig {
     /// Reads `~/.talaria/config` from disk and parses it. Always touches the file.
     /// Most callers should use [`load_cached`](Self::load_cached) instead.
     pub fn load() -> Self {
+        let path = config_path();
+        if let Some(path) = &path {
+            ensure_default_config_file(path);
+        }
+        Self::read_config(path.as_deref())
+    }
+
+    /// Load the ranking config without creating a default file.
+    pub fn load_read_only() -> Self {
+        Self::read_config(crate::config_path::current_read_only().as_deref())
+    }
+
+    fn read_config(path: Option<&Path>) -> Self {
         let mut config = Self::default();
-        if let Some(path) = config_path() {
-            ensure_default_config_file(&path);
-            config.apply_from_file(&path);
+        if let Some(path) = path {
+            config.apply_from_file(path);
             config.ensure_default_file_scan_roots_present();
         }
         config

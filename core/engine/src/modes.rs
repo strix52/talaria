@@ -169,6 +169,9 @@ pub enum Launch {
     Query {
         text: String,
     },
+    Explain {
+        text: String,
+    },
     ListModes,
     ReloadConfig,
     Toggle,
@@ -177,8 +180,9 @@ pub enum Launch {
     UnknownMode(String),
 }
 
-/// Arguments after the program name. Precedence: `reload-config`, a bare mode
-/// name, then `--list-modes`, `--mode`, `--query`, `--toggle`.
+/// Arguments after the program name. A leading `--explain` takes a query.
+/// Otherwise: `reload-config`, a bare mode name, then `--list-modes`,
+/// `--mode`, `--query`, `--toggle`.
 pub fn parse_args<I, S>(args: I) -> Launch
 where
     I: IntoIterator<Item = S>,
@@ -188,6 +192,14 @@ where
         .into_iter()
         .map(|arg| arg.as_ref().to_string())
         .collect();
+
+    if let Some((first, rest)) = args.split_first()
+        && first == "--explain"
+    {
+        return Launch::Explain {
+            text: rest.join(" "),
+        };
+    }
 
     if let Some(first) = args.first()
         && (first.eq_ignore_ascii_case(RELOAD_CONFIG_COMMAND) || first == RELOAD_CONFIG_FLAG)

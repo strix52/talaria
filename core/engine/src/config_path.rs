@@ -51,11 +51,26 @@ pub fn home() -> Option<String> {
 pub fn current() -> Option<ResolvedConfig> {
     if let Some(path) = overridden() {
         return Some(ResolvedConfig {
-            path,
+            path: ensured(path),
             migrated: false,
         });
     }
     crate::config::user_home_dir().map(|home| resolve_home(Path::new(&home)))
+}
+
+/// Resolve the config for a reader without creating directories or migrating it.
+pub(crate) fn current_read_only() -> Option<PathBuf> {
+    overridden().or_else(|| {
+        let home = crate::config::user_home_dir()?;
+        let home = Path::new(&home);
+        let current = look_sources::default_data_dir(home).join(CONFIG_NAME);
+        let legacy = home.join(LEGACY_CONFIG_NAME);
+        Some(if !current.exists() && legacy.exists() {
+            legacy
+        } else {
+            current
+        })
+    })
 }
 
 /// The config file to read and write. `$TALARIA_CONFIG_PATH` overrides everything;
@@ -63,7 +78,7 @@ pub fn current() -> Option<ResolvedConfig> {
 pub fn resolve(home: &Path) -> ResolvedConfig {
     match overridden() {
         Some(path) => ResolvedConfig {
-            path,
+            path: ensured(path),
             migrated: false,
         },
         None => resolve_home(home),
@@ -71,15 +86,14 @@ pub fn resolve(home: &Path) -> ResolvedConfig {
 }
 
 /// `$TALARIA_CONFIG_PATH`, when it names anything. Set but empty would resolve to
-/// wherever the app was launched from. Ensured like every other answer: an
-/// override into a folder that does not exist yet is a path Talaria cannot write.
+/// wherever the app was launched from.
 fn overridden() -> Option<PathBuf> {
     if let Ok(custom) = std::env::var(ENV_CONFIG_PATH)
         && !custom.trim().is_empty()
     {
-        return Some(ensured(PathBuf::from(custom.trim())));
+        return Some(PathBuf::from(custom.trim()));
     }
-    look_sources::overridden_data_dir().map(|dir| ensured(dir.join(CONFIG_NAME)))
+    look_sources::overridden_data_dir().map(|dir| dir.join(CONFIG_NAME))
 }
 
 /// Resolution against a home directory, ignoring the environment. Split out so
