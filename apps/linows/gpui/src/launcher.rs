@@ -240,7 +240,7 @@ pub struct Launcher {
     backdrop_loading: Option<bgimage::Key>,
     /// A picture that would not decode is not tried again every frame.
     backdrop_failed: Option<bgimage::Key>,
-    /// The selection pill's top, in list pixels, gliding between rows.
+    /// The selection pill's top, in rows, gliding between them.
     pill: Entity<TransitionState<f32>>,
     /// Set when the selection moves, read by the pill's paint: while the
     /// pill glides the viewport follows it, so the uniform list, which
@@ -2690,13 +2690,14 @@ impl Launcher {
         let transition =
             Transition::new(self.pill.clone(), motion::transition(motion::GLIDE_MS, cx))
                 .with_easing(motion::curve);
-        let goal = self.selected as f32 * row_pitch;
+        let goal = self.selected as f32;
         let fresh = self.pill_rows != self.rows_epoch;
         let moved = self.selected != self.last_selected;
         if moved {
             self.last_selected = self.selected;
         }
-        let handle = self.scroll.0.borrow().base_handle.clone();
+        let list = self.scroll.clone();
+        let count = self.rows.len();
         if fresh {
             self.pill_rows = self.rows_epoch;
             transition.jump_to(goal, cx);
@@ -2718,7 +2719,19 @@ impl Launcher {
         canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, _, window, cx| {
-                let top = *transition.evaluate(window, cx);
+                // The list snaps a row to whole device pixels, so at 125% its
+                // pitch is not the theme's: read the one it laid out with.
+                let (handle, row_pitch) = {
+                    let state = list.0.borrow();
+                    let laid_out = state.last_item_size.map(|size| size.contents.height);
+                    (
+                        state.base_handle.clone(),
+                        laid_out.map_or(row_pitch, |all| {
+                            measured_pitch(all.into(), count, row_pitch)
+                        }),
+                    )
+                };
+                let top = *transition.evaluate(window, cx) * row_pitch;
                 // The viewport keeps the whole pitch of the gliding pill in
                 // view, the webview's smooth `scrollIntoView` and the macOS
                 // `scrollTo` inside the glide; once the pill has landed the
@@ -3005,6 +3018,16 @@ fn row_note(text: impl Into<SharedString>, selected: bool, th: &Theme) -> Div {
     muted_text(text, th).when(selected, |el| el.text_color(th.text_secondary))
 }
 
+/// One row's share of the list's laid out height, or the theme's pitch before
+/// there is one.
+fn measured_pitch(contents: f32, count: usize, fallback: f32) -> f32 {
+    if contents > 0.0 && count > 0 {
+        contents / count as f32
+    } else {
+        fallback
+    }
+}
+
 /// Keep the gliding selection pill's full pitch inside the list viewport.
 fn scroll_offset_for_pill(top: f32, row_pitch: f32, scrolled: f32, view_h: f32) -> f32 {
     if top < scrolled {
@@ -3161,6 +3184,16 @@ mod tests {
             &level[1],
             HintItem::Action { label, .. } if label.as_ref() == "Back"
         ));
+    }
+
+    #[test]
+    fn the_pill_uses_the_pitch_the_list_laid_out() {
+        // 38 px at 125% is 47.5 device pixels; the list snaps it to 47.
+        let snapped = 47.0 / 1.25;
+        let pitch = measured_pitch(snapped * 13.0, 13, theme::ROW_PITCH);
+        assert!((pitch - snapped).abs() < 0.001);
+        assert_eq!(measured_pitch(0.0, 13, 38.0), 38.0);
+        assert_eq!(measured_pitch(500.0, 0, 38.0), 38.0);
     }
 
     #[test]
