@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      core_bench: ${{ steps.filter.outputs.core_bench }}
       linows: ${{ steps.filter.outputs.linows }}
       linows_windows: ${{ steps.filter.outputs.linows_windows }}
     steps:
@@ -45,6 +46,8 @@ jobs:
             rust:
               - 'core/**'
               - '.github/workflows/ci.yml'
+            core_bench:
+              - 'core/**'
             # "!(*.md)" is an extglob inside ONE pattern - every file under
             # apps/linows/ that is not markdown - so editing README.md or
             # BUILDING.md no longer fires these builds.
@@ -97,6 +100,88 @@ jobs:
 
       - name: Run tests (core workspace)
         run: cargo test --locked --workspace --manifest-path core/Cargo.toml
+
+  search-bench:
+    name: search-bench (Windows)
+    runs-on: windows-latest
+    needs: changes
+    if: needs.changes.outputs.core_bench == 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout base commit
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: _base
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            core
+
+      - name: Build benchmark binaries
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetDir = Join-Path $PWD 'core/target'
+          $env:CARGO_TARGET_DIR = $targetDir
+
+          cargo build --locked --release --manifest-path core/Cargo.toml -p look-engine --example search_bench
+          Copy-Item (Join-Path $targetDir 'release/examples/search_bench.exe') (Join-Path $env:RUNNER_TEMP 'search_bench_head.exe')
+
+          if ($env:EVENT_NAME -eq 'pull_request' -and (Test-Path '_base/core/engine/examples/search_bench.rs')) {
+            cargo build --locked --release --manifest-path _base/core/Cargo.toml -p look-engine --example search_bench
+            Copy-Item (Join-Path $targetDir 'release/examples/search_bench.exe') (Join-Path $env:RUNNER_TEMP 'search_bench_base.exe')
+          }
+
+      - name: Run alternating benchmarks and compare
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rounds = 3
+          $headExe = Join-Path $env:RUNNER_TEMP 'search_bench_head.exe'
+          $baseExe = Join-Path $env:RUNNER_TEMP 'search_bench_base.exe'
+          $hasBase = Test-Path $baseExe
+
+          $baseFiles = @()
+          $headFiles = @()
+
+          for ($i = 1; $i -le $rounds; $i++) {
+            if ($hasBase) {
+              $baseJson = Join-Path $env:RUNNER_TEMP "bench-base-$i.json"
+              & $baseExe --json $baseJson
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $baseFiles += $baseJson
+            }
+
+            $headJson = Join-Path $env:RUNNER_TEMP "bench-head-$i.json"
+            & $headExe --json $headJson
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $headFiles += $headJson
+          }
+
+          $compareArgs = @('scripts/compare-search-bench.py', '--head') + $headFiles
+          if ($hasBase) {
+            $compareArgs += @('--base') + $baseFiles
+          }
+          if ($env:GITHUB_STEP_SUMMARY) {
+            $compareArgs += @('--summary', $env:GITHUB_STEP_SUMMARY)
+          }
+
+          python @compareArgs
+          exit $LASTEXITCODE
 
   security:
     name: security
