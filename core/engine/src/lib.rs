@@ -92,6 +92,8 @@ struct IndexedCandidate {
 #[derive(Default)]
 pub struct QueryEngine {
     candidates: Vec<IndexedCandidate>,
+    // Parallel to candidates, so the typo check scans only masks first.
+    typo_masks: Vec<u64>,
     search_aliases: HashMap<String, Vec<String>>,
     /// Per-block score offset from a declared `bias`, keyed by block id. Kept
     /// beside the candidates rather than on them: the bias belongs to the
@@ -127,6 +129,7 @@ impl QueryEngine {
             .into_iter()
             .map(|candidate| IndexedCandidate::new(candidate, &block_names))
             .collect();
+        let typo_masks = candidates.iter().map(IndexedCandidate::typo_mask).collect();
         let mut search_aliases = config.search_aliases.clone();
         // A block's `aliases` are extra words that should find its rows. They
         // point at the block name, which every one of its rows carries in its
@@ -173,6 +176,7 @@ impl QueryEngine {
 
         Self {
             candidates,
+            typo_masks,
             search_aliases,
             source_biases,
             arg_rows,
@@ -603,9 +607,15 @@ impl QueryEngine {
                     let old = &self.candidates[index].candidate;
                     row.use_count = old.use_count;
                     row.last_used_at_unix_s = old.last_used_at_unix_s;
-                    self.candidates[index] = IndexedCandidate::new(row, &no_blocks);
+                    let row = IndexedCandidate::new(row, &no_blocks);
+                    self.typo_masks[index] = row.typo_mask();
+                    self.candidates[index] = row;
                 }
-                None => self.candidates.push(IndexedCandidate::new(row, &no_blocks)),
+                None => {
+                    let row = IndexedCandidate::new(row, &no_blocks);
+                    self.typo_masks.push(row.typo_mask());
+                    self.candidates.push(row);
+                }
             }
         }
     }
@@ -670,6 +680,7 @@ impl QueryEngine {
     fn remove_candidate(&mut self, index: usize) {
         let last = (self.candidates.len() - 1) as u32;
         self.candidates.swap_remove(index);
+        self.typo_masks.swap_remove(index);
         let index = index as u32;
         self.arg_rows.retain(|_, row| *row != index);
         for row in self.arg_rows.values_mut() {
@@ -781,6 +792,14 @@ impl IndexedCandidate {
             path_search,
             walker_path,
             keywords_search,
+        }
+    }
+
+    fn typo_mask(&self) -> u64 {
+        if self.walker_path.is_some() {
+            0
+        } else {
+            look_matching::typo_title_mask(&self.title_search)
         }
     }
 }
@@ -1120,6 +1139,20 @@ mod tests {
             .collect();
         assert_eq!(picked, ["file:/r/budget.txt"]);
         assert_eq!(engine.search("budget", 5)[0].id, "file:/r/budget.txt");
+    }
+
+    #[test]
+    fn one_typo_still_finds_an_app_moved_by_a_file_removal() {
+        let mut engine = QueryEngine::new(vec![
+            walked(CandidateKind::File, "/r/old.txt"),
+            Candidate::new("app:opencode", CandidateKind::App, "OpenCode", ""),
+        ]);
+        engine.apply_file_changes(&FileChanges {
+            gone: vec!["/r/old.txt".into()],
+            rows: vec![walked(CandidateKind::File, "/r/new.txt")],
+            ..Default::default()
+        });
+        assert_eq!(engine.search("opnecode", 5)[0].id, "app:opencode");
     }
 
     #[test]

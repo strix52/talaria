@@ -6,6 +6,27 @@ pub struct PreparedQuery<'a> {
     chars: Vec<char>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypoMatch {
+    Title,
+    Word,
+    Prefix,
+}
+
+pub struct TypoFilter {
+    starts: u32,
+    letters: u32,
+    allowed_missing: u32,
+}
+
+impl TypoFilter {
+    #[inline]
+    pub fn admits(&self, title_mask: u64) -> bool {
+        let missing = self.letters & !(title_mask as u32);
+        (title_mask >> 32) as u32 & self.starts != 0 && missing.count_ones() <= self.allowed_missing
+    }
+}
+
 const MAX_DP_QUERY_LEN: usize = 64;
 const MATCH_BASE: i64 = 10;
 const WORD_BOUNDARY_BONUS: i64 = 8;
@@ -15,7 +36,7 @@ const CONSECUTIVE_BONUS_STEP: i64 = 6;
 const MAX_GAP_PENALTY: i64 = 20;
 
 impl PreparedQuery<'_> {
-    fn raw(&self) -> &str {
+    pub fn raw(&self) -> &str {
         self.raw
     }
 
@@ -25,6 +46,21 @@ impl PreparedQuery<'_> {
 
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
+    }
+
+    pub fn typo_filter(&self) -> Option<TypoFilter> {
+        if self.len() < 4 {
+            return None;
+        }
+        Some(TypoFilter {
+            starts: letter_bit(self.chars[0]) | letter_bit(self.chars[1]),
+            allowed_missing: u32::from(self.len() > 4),
+            letters: self
+                .chars
+                .iter()
+                .copied()
+                .fold(0, |mask, ch| mask | letter_bit(ch)),
+        })
     }
 }
 
@@ -39,6 +75,95 @@ pub fn prepare_query(query: &str) -> PreparedQuery<'_> {
 pub fn fuzzy_score(query: &str, title: &str) -> Option<i64> {
     let prepared = prepare_query(query);
     fuzzy_score_prepared(&prepared, title)
+}
+
+fn letter_bit(ch: char) -> u32 {
+    1 << (ch as u32 % 32)
+}
+
+fn is_word_separator(ch: char) -> bool {
+    !ch.is_alphanumeric()
+}
+
+/// Word initials above the mask of all characters. Collisions are harmless.
+pub fn typo_title_mask(title: &str) -> u64 {
+    let starts = title
+        .split(is_word_separator)
+        .chain(std::iter::once(title))
+        .filter_map(|word| word.chars().next())
+        .fold(0, |mask, ch| mask | letter_bit(ch));
+    let letters = title.chars().fold(0, |mask, ch| mask | letter_bit(ch));
+    (u64::from(starts) << 32) | u64::from(letters)
+}
+
+pub fn typo_match_prepared(query: &PreparedQuery<'_>, title: &str) -> Option<TypoMatch> {
+    if query.len() < 4 {
+        return None;
+    }
+
+    if query.raw().contains(is_word_separator) {
+        return (one_edit(query, title) == Some(TypoMatch::Word)).then_some(TypoMatch::Title);
+    }
+
+    let mut prefix = None;
+    for word in title.split(is_word_separator) {
+        match one_edit(query, word) {
+            Some(TypoMatch::Word) if word.len() == title.len() => return Some(TypoMatch::Title),
+            Some(TypoMatch::Word) => return Some(TypoMatch::Word),
+            Some(TypoMatch::Prefix) => prefix = Some(TypoMatch::Prefix),
+            _ => {}
+        }
+    }
+    prefix
+}
+
+fn one_edit(query: &PreparedQuery<'_>, word: &str) -> Option<TypoMatch> {
+    // Even a one-byte character needs a byte in the title.
+    if word.len() + 1 < query.len() {
+        return None;
+    }
+
+    let mut typed = query.raw().chars();
+    let mut target = word.chars();
+    let mut first = true;
+    loop {
+        let typed_before = typed.as_str();
+        let target_before = target.as_str();
+        let a = typed.next();
+        let b = target.next();
+        if a == b {
+            a?;
+            first = false;
+            continue;
+        }
+
+        let typed_tail = typed.as_str();
+        let target_tail = target.as_str();
+        if let (Some(a), Some(b)) = (a, b) {
+            // The two crossed letters must both be present in the query.
+            if typed.next() == Some(b) && target.next() == Some(a) {
+                if typed.as_str() == target.as_str() {
+                    return Some(TypoMatch::Word);
+                }
+                // Require most of the word before allowing a partial correction.
+                if query.len() > 4
+                    && let Some(suffix) = target.as_str().strip_prefix(typed.as_str())
+                    && suffix.chars().take(query.len()).count() < query.len()
+                {
+                    return Some(TypoMatch::Prefix);
+                }
+            }
+        }
+        if !first
+            && query.len() > 4
+            && (typed_tail == target_tail
+                || typed_tail == target_before
+                || typed_before == target_tail)
+        {
+            return Some(TypoMatch::Word);
+        }
+        return None;
+    }
 }
 
 #[inline]
@@ -227,6 +352,67 @@ pub fn fuzzy_quality_bonus_prepared(query: &PreparedQuery<'_>, title: &str) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_typo_accepts_each_edit_in_a_title_word() {
+        let title = "run opencode now";
+        for query in ["opnecode", "opemcode", "oppencode", "opncode"] {
+            let query = prepare_query(query);
+            assert!(query.typo_filter().unwrap().admits(typo_title_mask(title)));
+            assert!(typo_match_prepared(&query, title).is_some());
+        }
+        let filter = prepare_query("opnecode").typo_filter().unwrap();
+        assert!(!filter.admits(typo_title_mask("paint")));
+        assert!(
+            typo_match_prepared(&prepare_query("privcay settings"), "privacy settings").is_some()
+        );
+    }
+
+    #[test]
+    fn one_typo_checks_query_length_first_letter_and_word_boundaries() {
+        for (query, title) in [
+            ("ocd", "cod"),
+            ("coda", "code"),
+            ("codx", "cod"),
+            ("cod", "code"),
+            ("xetting", "setting"),
+            ("pencode", "opencode"),
+            ("xopencode", "opencode"),
+            ("opnecxo", "opencode"),
+            ("opnecode", "myopencode"),
+            ("opencode", "opencode"),
+            ("open", "opencode"),
+            ("opnec", "opencltest"),
+        ] {
+            assert_eq!(
+                typo_match_prepared(&prepare_query(query), title),
+                None,
+                "{query} in {title}"
+            );
+        }
+        assert!(typo_match_prepared(&prepare_query("ocde"), "code").is_some());
+        assert!(typo_match_prepared(&prepare_query("opnec"), "opencode").is_some());
+    }
+
+    #[test]
+    fn one_typo_compares_unicode_characters() {
+        for query in [
+            "日語本入力器",
+            "日本語出力器",
+            "日本語力器",
+            "日本語語入力器",
+        ] {
+            let query = prepare_query(query);
+            let title = "日本語入力器";
+            assert!(query.typo_filter().unwrap().admits(typo_title_mask(title)));
+            assert!(typo_match_prepared(&query, title).is_some());
+        }
+        assert!(typo_match_prepared(&prepare_query("本日語入力"), "日本語入力").is_some());
+        assert_eq!(
+            typo_match_prepared(&prepare_query("月本語入力"), "日本語入力"),
+            None
+        );
+    }
 
     #[test]
     fn exact_match_returns_max_score() {

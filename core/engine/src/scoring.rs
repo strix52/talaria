@@ -16,6 +16,7 @@ const SETTINGS_ON_NON_SETTINGS_QUERY_PENALTY: i64 = -180;
 
 pub(crate) fn contains_match_score(
     query: &str,
+    terms: &[&str],
     title: &str,
     subtitle: Option<&str>,
 ) -> Option<i64> {
@@ -29,17 +30,20 @@ pub(crate) fn contains_match_score(
         return Some(SCORE_SUBTITLE_CONTAINS);
     }
 
-    let mut has_terms = false;
-    let all_match = query.split_whitespace().all(|t| {
-        has_terms = true;
-        title.contains(t) || subtitle.is_some_and(|sub| sub.contains(t))
-    });
+    (!terms.is_empty()
+        && terms
+            .iter()
+            .all(|&term| title.contains(term) || subtitle.is_some_and(|sub| sub.contains(term))))
+    .then_some(SCORE_TOKEN_ALL_MATCH)
+}
 
-    if has_terms && all_match {
-        return Some(SCORE_TOKEN_ALL_MATCH);
+pub(crate) fn contains_query_terms(query: &str) -> Vec<&str> {
+    // The literal checks already cover a single term with no spaces.
+    if query.contains(char::is_whitespace) {
+        query.split_whitespace().collect()
+    } else {
+        Vec::new()
     }
-
-    None
 }
 
 pub(crate) fn path_match_score(query: &str, path: &str) -> Option<i64> {
@@ -309,26 +313,54 @@ mod tests {
 
     #[test]
     fn contains_match_title_scores_higher_than_subtitle() {
-        let title_score = contains_match_score("safari", "safari browser", None).unwrap();
+        let title_score = contains_match_score("safari", &[], "safari browser", None).unwrap();
         let subtitle_score =
-            contains_match_score("safari", "other", Some("safari browser")).unwrap();
+            contains_match_score("safari", &[], "other", Some("safari browser")).unwrap();
         assert!(title_score > subtitle_score);
     }
 
     #[test]
     fn contains_match_returns_none_when_no_match() {
-        assert!(contains_match_score("xyz", "safari", Some("browser")).is_none());
+        assert!(contains_match_score("xyz", &[], "safari", Some("browser")).is_none());
     }
 
     #[test]
     fn contains_match_multi_token_all_present() {
-        let score = contains_match_score("visual code", "visual studio code", None);
+        let query = "visual code";
+        let score = contains_match_score(
+            query,
+            &contains_query_terms(query),
+            "visual studio code",
+            None,
+        );
         assert!(score.is_some());
     }
 
     #[test]
+    fn contains_match_with_surrounding_space_can_still_match_one_term() {
+        assert_eq!(
+            contains_match_score(
+                " visual ",
+                &contains_query_terms(" visual "),
+                "visual studio code",
+                None
+            ),
+            Some(SCORE_TOKEN_ALL_MATCH)
+        );
+    }
+
+    #[test]
     fn contains_match_multi_token_partial_returns_none() {
-        assert!(contains_match_score("visual xyz", "visual studio code", None).is_none());
+        let query = "visual xyz";
+        assert!(
+            contains_match_score(
+                query,
+                &contains_query_terms(query),
+                "visual studio code",
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]
