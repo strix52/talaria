@@ -5,7 +5,7 @@
 //!
 //! One rule runs through all of it: shape decides, spacing never does.
 
-use look_calc::is_math;
+use look_calc::{eval_query, is_math};
 
 /// Never evaluated. A result here would be noise on top of a real search.
 #[test]
@@ -111,5 +111,22 @@ fn spacing_is_never_the_deciding_factor() {
             is_math(spaced),
             "{tight:?} and {spaced:?} must agree"
         );
+    }
+}
+
+/// Ordinary launcher searches that resemble a conversion must stay quiet.
+#[test]
+fn non_conversion_queries_stay_quiet() {
+    for q in [
+        "f to c",
+        "go to settings",
+        "in to",
+        "5 to 9",
+        "10 in",
+        "mp4 to mp3",
+        "word to pdf",
+        "5 kg to km",
+    ] {
+        assert!(eval_query(q).is_none(), "{q:?} must not convert");
     }
 }

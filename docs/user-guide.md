@@ -17,7 +17,8 @@ files from Desktop and Downloads. Use `:files <name>` to search every indexed fi
 | Ctrl+, | Open Settings |
 | Ctrl+Shift+; | Reload config and sources |
 
-Type an arithmetic expression such as `sqrt(16)` to use the calculator.
+Type an arithmetic expression such as `sqrt(16)` or a unit conversion such as
+`72 F to C` or `5 km in miles` to use the calculator (volume uses US gallons).
 Press **Enter** to copy the answer. Type `speed` or `:speed` and press **Enter** to run the speed test.
 The dashboard shows live download, upload, ping and jitter. Use <kbd>Ctrl</kbd>+<kbd>C</kbd> to copy a finished result.
 
