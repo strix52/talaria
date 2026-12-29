@@ -1,13 +1,16 @@
 use crate::config::*;
 use crate::query::ParsedQuery;
 use crate::scoring::{
-    ScoredMatch, contains_match_score, default_browse_score, finalize_top_k, kind_bias,
-    looks_like_settings_query, path_depth_penalty, path_match_score, push_top_k,
+    ScoredMatch, contains_match_score, contains_query_terms, default_browse_score, finalize_top_k,
+    kind_bias, looks_like_settings_query, path_depth_penalty, path_match_score, push_top_k,
     query_kind_penalty_with_settings_flag,
 };
 use crate::{IndexedCandidate, QueryEngine};
 use look_indexing::{Candidate, CandidateIdKind, CandidateKind};
-use look_matching::{fuzzy_quality_bonus_prepared, fuzzy_score_prepared, prepare_query};
+use look_matching::{
+    PreparedQuery, TypoMatch, fuzzy_quality_bonus_prepared, fuzzy_score_prepared, prepare_query,
+    typo_match_prepared,
+};
 use look_ranking::rank_score;
 use regex::RegexBuilder;
 use std::collections::{BinaryHeap, HashSet};
@@ -443,13 +446,54 @@ impl QueryEngine {
         quick: Option<&QuickFiles>,
         limit: usize,
     ) -> Vec<(u32, i64)> {
-        // Stage 1: fast retrieval over all candidates into a bounded top-K pool.
         let prepared_query = prepare_query(normalized_query);
+        let mut typos = Vec::new();
+        if !normalized_query.contains('/')
+            && let Some(filter) = prepared_query.typo_filter()
+        {
+            for (idx, &mask) in self.typo_masks.iter().enumerate() {
+                if !filter.admits(mask) {
+                    continue;
+                }
+                let candidate = &self.candidates[idx];
+                if Self::passes(candidate, kind_filter, scope)
+                    && !candidate.title_search.contains(normalized_query)
+                    && let Some(typo) =
+                        typo_match_prepared(&prepared_query, &candidate.title_search)
+                {
+                    typos.push((idx, typo));
+                }
+            }
+        }
+
+        // Keep typo scoring out of the main loop for queries without corrections.
+        if typos.is_empty() {
+            self.score_text_query::<false>(&prepared_query, kind_filter, scope, quick, limit, typos)
+        } else {
+            self.score_text_query::<true>(&prepared_query, kind_filter, scope, quick, limit, typos)
+        }
+    }
+
+    fn score_text_query<const TYPOS: bool>(
+        &self,
+        prepared_query: &PreparedQuery<'_>,
+        kind_filter: Option<&CandidateKind>,
+        scope: Option<&str>,
+        quick: Option<&QuickFiles>,
+        limit: usize,
+        typos: Vec<(usize, TypoMatch)>,
+    ) -> Vec<(u32, i64)> {
+        // Stage 1: fast retrieval over all candidates into a bounded top-K pool.
+        let normalized_query = prepared_query.raw();
+        let mut typos = typos.into_iter().peekable();
         let mut top = BinaryHeap::new();
+        let mut strong_top = BinaryHeap::new();
+        let mut typo_top = BinaryHeap::new();
         // Quick search keeps the walker's rows in a pool of their own, so a
         // folder of matching files cannot crowd every app out of `top`.
         let mut files_top = BinaryHeap::new();
         let has_path_hint = normalized_query.contains('/');
+        let contains_terms = contains_query_terms(normalized_query);
         // Query-level flag reused across all candidates in this search pass.
         let settings_query = looks_like_settings_query(normalized_query);
         let pool_limit = (limit.saturating_mul(RERANK_POOL_MULTIPLIER)).max(RERANK_TOP_N);
@@ -472,7 +516,7 @@ impl QueryEngine {
             }
             // Use precomputed normalized strings from IndexedCandidate.
             // This avoids normalize_for_search allocations in the hot loop.
-            let title_score = fuzzy_score_prepared(&prepared_query, &candidate.title_search);
+            let title_score = fuzzy_score_prepared(prepared_query, &candidate.title_search);
             // Settings subtitles carry the pane's aliases, and they used to be
             // scored only for settings-shaped queries. That left every alias
             // unreachable otherwise: `wifi` could not find Wi-Fi, because the
@@ -483,16 +527,20 @@ impl QueryEngine {
             let subtitle_search = candidate.subtitle_search.as_deref();
             let subtitle_score = subtitle_search
                 .as_ref()
-                .and_then(|subtitle| fuzzy_score_prepared(&prepared_query, subtitle))
+                .and_then(|subtitle| fuzzy_score_prepared(prepared_query, subtitle))
                 .map(|value| value / 2);
-            let contains_score =
-                contains_match_score(normalized_query, &candidate.title_search, subtitle_search);
+            let contains_score = contains_match_score(
+                normalized_query,
+                &contains_terms,
+                &candidate.title_search,
+                subtitle_search,
+            );
             // Scored like a subtitle, and for the same reason: it says where the
             // row came from, not what the row is.
             let keywords_score = candidate
                 .keywords_search
                 .as_deref()
-                .and_then(|keywords| fuzzy_score_prepared(&prepared_query, keywords))
+                .and_then(|keywords| fuzzy_score_prepared(prepared_query, keywords))
                 .map(|value| value / 2);
             let path_score = if has_path_hint {
                 path_match_score(normalized_query, &candidate.path_search)
@@ -528,7 +576,22 @@ impl QueryEngine {
             .flatten()
             .max();
 
-            let Some(base) = base else {
+            // Keep literal matches and aliases ahead of corrections even when
+            // usage or source bias outweighs their original score difference.
+            let strong = TYPOS && (contains_score.is_some() || alias_score.is_some());
+            let typo_score = if TYPOS {
+                typos
+                    .next_if(|&(index, _)| index == idx)
+                    .filter(|_| !strong)
+                    .map(|(_, typo)| match typo {
+                        TypoMatch::Title => 1_100,
+                        TypoMatch::Word => 1_025,
+                        TypoMatch::Prefix => 950,
+                    })
+            } else {
+                None
+            };
+            let Some(base) = typo_score.or(base) else {
                 continue;
             };
 
@@ -547,28 +610,55 @@ impl QueryEngine {
             let scored = ScoredMatch::new(idx as u32, final_score, &candidate.candidate.title);
             if quick.is_some() && is_walker_row(&candidate.candidate) {
                 push_top_k(&mut files_top, scored, QUICK_FILE_POOL);
+            } else if strong {
+                push_top_k(&mut strong_top, scored, pool_limit);
+            } else if typo_score.is_some() {
+                push_top_k(&mut typo_top, scored, pool_limit);
             } else {
                 push_top_k(&mut top, scored, pool_limit);
             }
         }
 
-        let mut ranked = finalize_top_k(top);
         let files = finalize_top_k(files_top);
-
-        if normalized_query.chars().count() < RERANK_MIN_QUERY_CHARS {
+        if typo_top.is_empty() {
+            // Use the ordinary score order when there are no corrections.
+            top.append(&mut strong_top);
+            while top.len() > pool_limit {
+                top.pop();
+            }
+            let mut ranked = finalize_top_k(top);
+            self.rerank_text_matches(prepared_query, &mut ranked, RERANK_TOP_N);
             return with_files(top_limit(ranked, limit), files);
         }
 
+        let mut ranked = finalize_top_k(strong_top);
+        self.rerank_text_matches(prepared_query, &mut ranked, RERANK_TOP_N);
+        let remaining = RERANK_TOP_N.saturating_sub(ranked.len());
+        ranked.extend(finalize_top_k(typo_top));
+        let mut loose = finalize_top_k(top);
+        self.rerank_text_matches(prepared_query, &mut loose, remaining);
+        ranked.extend(loose);
+        with_files(top_limit(ranked, limit), files)
+    }
+
+    fn rerank_text_matches(
+        &self,
+        prepared_query: &PreparedQuery<'_>,
+        ranked: &mut [(u32, i64)],
+        budget: usize,
+    ) {
+        if prepared_query.len() < RERANK_MIN_QUERY_CHARS || budget == 0 {
+            return;
+        }
         // Stage 2: quality rerank only the leading window to keep latency bounded.
         // Two-stage retrieval:
         // 1) fast scorer over full candidate set
         // 2) quality rerank only on top-N candidates to keep latency predictable
-        let rerank_count = ranked.len().min(RERANK_TOP_N);
-        for entry in ranked.iter_mut().take(rerank_count) {
+        for entry in ranked.iter_mut().take(budget) {
             // Reuse the precomputed normalized title from IndexedCandidate rather
             // than re-normalizing here on every rerank.
             let title_search = &self.candidates[entry.0 as usize].title_search;
-            entry.1 += fuzzy_quality_bonus_prepared(&prepared_query, title_search);
+            entry.1 += fuzzy_quality_bonus_prepared(prepared_query, title_search);
         }
 
         ranked.sort_by(|a, b| {
@@ -578,7 +668,6 @@ impl QueryEngine {
                 title_a.cmp(title_b)
             })
         });
-        with_files(top_limit(ranked, limit), files)
     }
 
     /// Every match, ranked: what `f"`, `d"`, `r"` and the tests see.
@@ -785,6 +874,117 @@ mod tests {
     use super::{QUICK_FILE_LIMIT, QueryEngine, QuickFiles};
     use crate::config::RuntimeConfig;
     use look_indexing::{Candidate, CandidateKind};
+
+    fn typo_engine() -> QueryEngine {
+        let mut shared = Candidate::new(
+            "setting:shared",
+            CandidateKind::App,
+            "Shared experiences",
+            "",
+        );
+        shared.subtitle = Some("System Settings open network control device".into());
+        let mut about = Candidate::new("setting:about", CandidateKind::App, "About", "");
+        about.subtitle = Some("System Settings settings info groups".into());
+        QueryEngine::new(vec![
+            Candidate::new("app:opencode", CandidateKind::App, "OpenCode", ""),
+            Candidate::new("app:opencode-ui", CandidateKind::App, "OpenCode UI", ""),
+            Candidate::new("app:settings", CandidateKind::App, "Settings", ""),
+            Candidate::new("setting:theme", CandidateKind::App, "Theme Settings", ""),
+            shared,
+            about,
+        ])
+    }
+
+    #[test]
+    fn one_typo_in_a_name_beats_scattered_subtitle_matches() {
+        let engine = typo_engine();
+        for (query, title) in [
+            ("opnecode", "OpenCode"),
+            ("opncode", "OpenCode"),
+            ("settigns", "Settings"),
+            ("setings", "Settings"),
+        ] {
+            let results = engine.search_quick(query, 10, &QuickFiles::default());
+            assert_eq!(results[0].0.title.as_ref(), title, "{query}");
+        }
+    }
+
+    #[test]
+    fn one_typo_keeps_correct_query_order() {
+        let engine = typo_engine();
+        for (query, first, second) in [
+            ("opencode", "OpenCode", "OpenCode UI"),
+            ("settings", "Settings", "Theme Settings"),
+        ] {
+            let results = engine.search_quick(query, 10, &QuickFiles::default());
+            assert_eq!(results[0].0.title.as_ref(), first);
+            assert_eq!(results[1].0.title.as_ref(), second);
+        }
+    }
+
+    #[test]
+    fn one_typo_ranks_below_literal_prefix_and_substring() {
+        let engine = QueryEngine::new(vec![
+            Candidate::new("app:opencode", CandidateKind::App, "OpenCode", ""),
+            Candidate::new("app:prefix", CandidateKind::App, "Opnecode Tools", ""),
+            Candidate::new("app:substring", CandidateKind::App, "Myopnecode", ""),
+        ]);
+        let results = engine.search_quick("opnecode", 10, &QuickFiles::default());
+        let titles: Vec<_> = results.iter().map(|(row, _)| row.title.as_ref()).collect();
+        assert_eq!(titles, ["Opnecode Tools", "Myopnecode", "OpenCode"]);
+    }
+
+    #[test]
+    fn one_typo_ranks_below_a_configured_alias_and_respects_picks() {
+        let mut config = RuntimeConfig::default();
+        config
+            .search_aliases
+            .insert("opnecode".into(), vec!["terminal".into()]);
+        let mut engine = QueryEngine::new_with_config(
+            vec![
+                Candidate::new("app:terminal", CandidateKind::App, "Terminal", ""),
+                Candidate::new("app:opencode", CandidateKind::App, "OpenCode", ""),
+                Candidate::new("app:opencode-ui", CandidateKind::App, "OpenCode UI", ""),
+            ],
+            &config,
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        for _ in 0..10 {
+            engine.record_query_pick_in_memory("opnecode", "app:opencode-ui", now);
+        }
+        let results = engine.search_scored("opnecode", 10);
+        let titles: Vec<_> = results.iter().map(|(row, _)| row.title.as_ref()).collect();
+        assert_eq!(titles, ["Terminal", "OpenCode UI", "OpenCode"]);
+    }
+
+    #[test]
+    fn one_typo_leaves_unrelated_short_words_and_walker_rows_out() {
+        let engine = QueryEngine::new(vec![
+            Candidate::new("app:node", CandidateKind::App, "Node", ""),
+            Candidate::new(
+                "file:opencode",
+                CandidateKind::File,
+                "opencode.txt",
+                "/Downloads/opencode.txt",
+            ),
+            Candidate::new(
+                "src:projects:opencode",
+                CandidateKind::Folder,
+                "OpenCode",
+                "/code/opencode",
+            ),
+        ]);
+        assert!(engine.search_scored("note", 10).is_empty());
+        let results = engine.search_scored("opnecode", 10);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0.id.as_ref(), "src:projects:opencode");
+        assert!(engine.search_scored("f\"opnecode", 10).is_empty());
+        assert!(engine.search_scored(":files opnecode", 10).is_empty());
+        assert!(engine.search_scored("r\"opnecode", 10).is_empty());
+    }
 
     #[test]
     fn a_source_row_hides_the_file_walker_row_for_the_same_path() {
