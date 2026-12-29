@@ -31,6 +31,26 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) for both workspaces. Run
 `bash scripts/check-core-deps.sh` from Git Bash as well. GitHub Actions
 runs the application and core checks on Windows.
 
+## Search benchmark
+
+`core/engine/examples/search_bench.rs` builds a deterministic synthetic index
+(~31,000 rows: 30,000 files, 800 folders, 150 apps, 60 settings) and times
+engine construction plus common search queries. Run it in release mode:
+
+```cmd
+cargo run --locked --release --manifest-path core/Cargo.toml -p look-engine --example search_bench -- --json bench-head.json
+```
+
+To compare base and head JSON outputs locally (the same script CI uses):
+
+```cmd
+python scripts/compare-search-bench.py --base bench-base.json --head bench-head.json
+```
+
+Pass multiple `--base` and `--head` files from alternating runs to reduce
+measurement noise. The script exits non-zero only on a repeated regression
+(median >= 1.50x slower and >= 500 us slower, repeated across alternating pairs).
+
 ## Package a release
 
 See [Building Talaria](apps/linows/BUILDING.md) for the NSIS installer and
