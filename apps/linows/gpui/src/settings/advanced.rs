@@ -43,6 +43,16 @@ const QUICK_FILES: Switch = Switch {
     off: "false",
     default_on: true,
 };
+const CLIPBOARD_HISTORY: Switch = Switch {
+    id: "settings-clipboard-history",
+    key: linows_backend::clipboard_history::ENABLED_KEY,
+    label: "Clipboard history",
+    on: "true",
+    off: "false",
+    default_on: false,
+};
+const CLIPBOARD_HISTORY_HINT: &str =
+    "Keeps copied text and images on this PC for 30 days, not encrypted. Open it with :clip";
 const QUICK_FILES_HINT: &str =
     "Up to 3 from Desktop and Downloads, below apps. :files searches every file";
 const DRIVES_HINT: &str = "Toggle non-system drives to scan them";
@@ -192,6 +202,7 @@ pub(super) fn keys() -> Vec<&'static str> {
         EXTRA_DIRS.key,
         SKIP_DIRS.key,
         weburl::WEB_SEARCH_ENGINE_KEY,
+        CLIPBOARD_HISTORY.key,
         LAUNCH_AT_LOGIN.key,
         ADD_TO_PATH.key,
     ]
@@ -432,6 +443,12 @@ impl Settings {
             .child(self.drives_rows(th, cx))
             .child(self.dir_rows(&EXTRA_DIRS, th, cx))
             .child(self.dir_rows(&SKIP_DIRS, th, cx))
+            .child(controls::divider(th))
+            .child(controls::section("Clipboard", th))
+            .child(
+                self.switch_row(&CLIPBOARD_HISTORY, th, cx)
+                    .child(controls::hint(CLIPBOARD_HISTORY_HINT, th)),
+            )
             .child(controls::divider(th))
             .child(controls::section("Startup", th))
             .child(

@@ -8,6 +8,7 @@
 pub mod autostart;
 pub mod calc;
 pub mod cli_path;
+pub mod clipboard_history;
 pub mod clipboard_write;
 pub mod config;
 pub mod connectors;

@@ -644,6 +644,7 @@ fn main() {
     // Off the startup path: it reads directories and spawns processes.
     std::thread::spawn(|| linows_backend::connectors::start(state()));
     linows_backend::sources_watch::start();
+    linows_backend::clipboard_history::start();
 
     motion::set_desktop_reduces(linows_backend::platform::reduce_motion());
     // The one read until the user reloads.

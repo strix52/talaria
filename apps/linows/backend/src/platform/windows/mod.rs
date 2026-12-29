@@ -11,6 +11,7 @@ pub fn ensure_mta() {
 }
 
 pub mod autostart;
+pub(crate) mod clip_watch;
 pub mod clipboard;
 pub mod drives;
 pub mod fonts;

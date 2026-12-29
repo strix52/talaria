@@ -10,8 +10,8 @@ use gpui::Keystroke;
 use linows_backend::look_engine::hotkey::{Hotkey, HotkeyCheck, Key, Modifier};
 
 use crate::shortcuts::{
-    ACTIONS, APPS_FOCUS, CLEAR_PICKS, COMMAND_MODE, COPY, EDIT, HELP, HIDE_APP, OPEN_PICKED, PASTE,
-    PICK, RELOAD_CONFIG, REVEAL, SETTINGS, TERMINAL, TRASH, WEB_SEARCH,
+    ACTIONS, APPS_FOCUS, CLEAR_PICKS, CLIPBOARD, COMMAND_MODE, COPY, EDIT, HELP, HIDE_APP,
+    OPEN_PICKED, PASTE, PICK, RELOAD_CONFIG, REVEAL, SETTINGS, TERMINAL, TRASH, WEB_SEARCH,
 };
 
 pub const CONFIG_KEY_PREFIX: &str = "shortcut_";
@@ -79,6 +79,7 @@ pub const DEFINITIONS: &[Definition] = &[
     def(TERMINAL, &["ctrl+t"], Scope::Launcher),
     def(WEB_SEARCH, &["ctrl+enter"], Scope::Launcher),
     def(COMMAND_MODE, &["ctrl+/", "ctrl+shift+/"], Scope::Launcher),
+    def(CLIPBOARD, &["ctrl+shift+v"], Scope::Launcher),
     def(HIDE_APP, &["ctrl+shift+h"], Scope::Launcher),
     // Bound on 1; the same modifiers answer on every digit.
     def(APPS_FOCUS, &["alt+1"], Scope::Launcher),

@@ -6,7 +6,7 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_V, VkKeyScanW,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V, VkKeyScanW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -56,6 +56,19 @@ fn release_outstanding(inserted: &[INPUT]) {
     }
     let ups: Vec<INPUT> = down.iter().rev().map(|key| key_input(*key, true)).collect();
     let _ = unsafe { SendInput(&ups, std::mem::size_of::<INPUT>() as i32) };
+}
+
+/// A key still held that would turn the paste chord into another one.
+/// Ctrl is not here: the chord uses it.
+pub fn chord_is_spoiled() -> bool {
+    [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(is_down)
+}
+
+/// The window with the keyboard, as a number to compare with a later one.
+pub fn foreground_window() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
 }
 
 pub fn self_is_foreground() -> bool {

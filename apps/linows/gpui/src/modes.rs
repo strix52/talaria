@@ -179,13 +179,21 @@ pub const COMMAND_ENTRIES: &[CommandEntry] = &[
         glyph: glyphs::INFO,
         power: None,
     },
-    // Notes opens from the typed command catalog.
+    // Notes and Clipboard History open from the typed command catalog.
     CommandEntry {
         id: "note",
         title: "Notes",
         aliases: &[],
         detail: "Quick plain-text notes",
         glyph: glyphs::FILE,
+        power: None,
+    },
+    CommandEntry {
+        id: "clip",
+        title: "Clipboard History",
+        aliases: &["copied", "paste"],
+        detail: "Find and paste copied text and images",
+        glyph: glyphs::CLIPBOARD,
         power: None,
     },
     power::LOCK,
@@ -344,6 +352,7 @@ mod tests {
             (" Speed Test ", "speed", "Speed Test"),
             ("internet speed", "speed", "Speed Test"),
             ("note", "note", "Notes"),
+            ("clipboard", "clip", "Clipboard History"),
             ("shut", "shutdown", "Shut Down"),
             ("power off", "shutdown", "Shut Down"),
             ("log off", "signout", "Sign Out"),

@@ -3299,6 +3299,7 @@ dependencies = [
  "arboard",
  "base64",
  "chrono",
+ "image",
  "look-calc",
  "look-engine",
  "look-matching",

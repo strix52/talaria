@@ -17,7 +17,7 @@ use linows_backend::host::LauncherWindow;
 use linows_backend::look_engine::bar_slot;
 use linows_backend::search as engine;
 use linows_backend::{
-    clipboard_write, config, files, launch, paste, sources, tools, trash, weburl,
+    clipboard_history, clipboard_write, config, files, launch, paste, sources, tools, trash, weburl,
 };
 
 use crate::actions::{self, ActionId, Menu};
@@ -815,6 +815,12 @@ impl Launcher {
                 self.enter_command_mode(self.commands.last_regular(), "", cx);
                 true
             }
+            Some(shortcuts::CLIPBOARD) => {
+                if let Some(index) = Commands::index_of("clip") {
+                    self.enter_command_mode(index, "", cx);
+                }
+                true
+            }
             Some(shortcuts::ACTIONS) if !menu => {
                 self.open_menu(cx);
                 true
@@ -1473,6 +1479,17 @@ impl Launcher {
             },
         );
         true
+    }
+
+    /// Clips from `:clip`, the first already on the clipboard. The screen
+    /// closes first, so the next open starts at home.
+    pub(crate) fn paste_clips(
+        &mut self,
+        steps: Vec<clipboard_history::Step>,
+        cx: &mut Context<Self>,
+    ) {
+        self.exit_command_mode(cx);
+        clipboard_history::paste(Arc::new(self.shell.clone()), steps);
     }
 
     /// Ctrl+I pastes every picked item, or the selected file or folder.

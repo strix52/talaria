@@ -33,7 +33,7 @@ use windows::Win32::UI::Shell::DROPFILES;
 // CF_HDROP. Defined in winuser.h as `15`; the windows crate exposes it via
 // Win32_System_Ole / Win32_System_SystemServices, but it's just a constant -
 // we use the raw value to keep the feature surface tight.
-const CF_HDROP: u32 = 15;
+pub(super) const CF_HDROP: u32 = 15;
 const CF_UNICODETEXT: u32 = 13;
 // One path per line, the separator every Windows text target expects.
 const TEXT_SEPARATOR: &str = "\r\n";
@@ -71,7 +71,7 @@ pub(crate) fn copy_files(paths: &[String]) -> Result<(), String> {
 
 /// The shell's file list: a DROPFILES header followed by null-terminated UTF-16
 /// paths, capped by one more null.
-unsafe fn set_hdrop(paths: &[String]) -> Result<(), String> {
+pub(super) unsafe fn set_hdrop(paths: &[String]) -> Result<(), String> {
     let utf16: Vec<Vec<u16>> = paths
         .iter()
         .map(|p| {
@@ -103,7 +103,7 @@ unsafe fn set_hdrop(paths: &[String]) -> Result<(), String> {
 }
 
 /// The same paths as plain text, for every target that cannot read CF_HDROP.
-unsafe fn set_text(text: &str) -> Result<(), String> {
+pub(super) unsafe fn set_text(text: &str) -> Result<(), String> {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     // Zero-init supplies the terminator the format requires.
     let terminator = 2;
@@ -117,7 +117,7 @@ unsafe fn set_text(text: &str) -> Result<(), String> {
 /// Hands one format to the clipboard, which takes ownership of the allocation
 /// on success. `fill` writes into `size` bytes of zeroed, suitably aligned
 /// memory.
-unsafe fn set_clipboard_data(
+pub(super) unsafe fn set_clipboard_data(
     format: u32,
     size: usize,
     fill: impl FnOnce(*mut u8),

@@ -20,8 +20,12 @@ const JOURNAL_SIZE_LIMIT_BYTES: i64 = 4 * 1024 * 1024;
 /// user copied.
 pub const MAX_CLIPBOARD_ROWS: usize = 5_000;
 /// Capped far lower than text, and separately: each row is megabytes on disk,
-/// and a screenshot burst must not evict text under a shared cap.
-pub const MAX_CLIPBOARD_IMAGE_ROWS: usize = 50;
+/// and a screenshot burst must not evict text under a shared cap. The shell
+/// also caps the bytes, which is what usually bites first.
+pub const MAX_CLIPBOARD_IMAGE_ROWS: usize = 200;
+/// How much of a clip a list row carries. A clip can be a megabyte, and a list
+/// of hundreds of those would be read on every keystroke.
+pub const CLIPBOARD_EXCERPT_CHARS: usize = 2_000;
 
 pub const CLIPBOARD_KIND_TEXT: &str = "text";
 pub const CLIPBOARD_KIND_IMAGE: &str = "image";
@@ -110,6 +114,18 @@ pub struct ClipboardEntry {
     pub content_hash: String,
     pub app_bundle_id: Option<String>,
     pub copied_at_unix_s: i64,
+}
+
+/// Reads `id, content, kind, content_hash, app_bundle_id, copied_at_unix_s`.
+fn clipboard_row(row: &rusqlite::Row) -> rusqlite::Result<ClipboardEntry> {
+    Ok(ClipboardEntry {
+        id: row.get(0)?,
+        content: row.get(1)?,
+        kind: row.get(2)?,
+        content_hash: row.get(3)?,
+        app_bundle_id: row.get(4)?,
+        copied_at_unix_s: row.get(5)?,
+    })
 }
 
 pub struct SqliteStore {
@@ -720,16 +736,7 @@ impl SqliteStore {
     ) -> StorageResult<Vec<ClipboardEntry>> {
         let query = query.trim();
         let limit = limit as i64;
-        let map_row = |row: &rusqlite::Row| -> rusqlite::Result<ClipboardEntry> {
-            Ok(ClipboardEntry {
-                id: row.get(0)?,
-                content: row.get(1)?,
-                kind: row.get(2)?,
-                content_hash: row.get(3)?,
-                app_bundle_id: row.get(4)?,
-                copied_at_unix_s: row.get(5)?,
-            })
-        };
+        let map_row = clipboard_row;
         let select = "SELECT id, content, kind, content_hash, app_bundle_id, copied_at_unix_s
                       FROM clipboard_entries WHERE kind = ?1";
         let rows = if query.is_empty() {
@@ -748,6 +755,58 @@ impl SqliteStore {
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
+    }
+
+    /// Text and images together, newest first, each cut to
+    /// `CLIPBOARD_EXCERPT_CHARS`. The search still covers the whole clip; read
+    /// the rest with `clipboard_entry`.
+    pub fn recent_clipboard_entries(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<ClipboardEntry>> {
+        let query = query.trim();
+        // An empty query makes `%%`, which matches every row.
+        let pattern = format!("%{}%", like_escape(query));
+        let mut stmt = self.conn.prepare(
+            "SELECT id, substr(content, 1, ?3), kind, content_hash, app_bundle_id, copied_at_unix_s
+             FROM clipboard_entries WHERE content LIKE ?1 ESCAPE '\\'
+             ORDER BY copied_at_unix_s DESC, id DESC LIMIT ?2",
+        )?;
+        let mapped = stmt.query_map(
+            params![pattern, limit as i64, CLIPBOARD_EXCERPT_CHARS as i64],
+            clipboard_row,
+        )?;
+        Ok(mapped.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// One clip in full, or `None` once it is gone.
+    pub fn clipboard_entry(&self, id: i64) -> StorageResult<Option<ClipboardEntry>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, content, kind, content_hash, app_bundle_id, copied_at_unix_s
+                 FROM clipboard_entries WHERE id = ?1",
+                params![id],
+                clipboard_row,
+            )
+            .optional()?)
+    }
+
+    /// Forgets every clip copied before `older_than_unix_s`.
+    pub fn expire_clipboard_entries(&self, older_than_unix_s: i64) -> StorageResult<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM clipboard_entries WHERE copied_at_unix_s < ?1",
+            params![older_than_unix_s],
+        )?)
+    }
+
+    /// Makes deletes on this connection overwrite what they remove. Off by
+    /// default because it costs writes; a store of copied text wants it.
+    pub fn overwrite_deleted_content(&self) -> StorageResult<()> {
+        self.conn
+            .query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
+        Ok(())
     }
 
     /// What the shell sweeps its image directory against: a file with no hash
@@ -1487,6 +1546,46 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn the_mixed_list_is_newest_first_searchable_and_cut() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let long = format!("{}needle", "x".repeat(CLIPBOARD_EXCERPT_CHARS));
+        let text = store.record_clipboard_entry(&long, None).unwrap().unwrap();
+        let image = store
+            .record_clipboard_image("Image 10 x 20", "aaaa", None)
+            .unwrap()
+            .unwrap();
+
+        let all = store.recent_clipboard_entries("", 10).unwrap();
+        assert_eq!(all.iter().map(|c| c.id).collect::<Vec<_>>(), [image, text]);
+        assert_eq!(all[1].content.len(), CLIPBOARD_EXCERPT_CHARS);
+        // Found by what the row does not show, and whole when asked for.
+        let found = store.recent_clipboard_entries("NEEDLE", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(store.clipboard_entry(text).unwrap().unwrap().content, long);
+        assert_eq!(store.recent_clipboard_entries("%", 10).unwrap().len(), 0);
+        assert_eq!(store.clipboard_entry(9_999).unwrap(), None);
+    }
+
+    #[test]
+    fn expiry_forgets_only_what_is_older() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.overwrite_deleted_content().unwrap();
+        let old = store.record_clipboard_entry("old", None).unwrap().unwrap();
+        store.record_clipboard_entry("new", None).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE clipboard_entries SET copied_at_unix_s = 100 WHERE id = ?1",
+                params![old],
+            )
+            .unwrap();
+        assert_eq!(store.expire_clipboard_entries(101).unwrap(), 1);
+        let left = store.recent_clipboard_entries("", 10).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].content, "new");
     }
 
     #[test]

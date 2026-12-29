@@ -4,6 +4,7 @@
 //! it; the ones not ported yet say so in place of their body.
 
 mod calc;
+mod clip;
 mod note;
 pub(crate) mod power;
 mod shell;
@@ -78,7 +79,14 @@ fn hint(id: &str) -> Arc<[HintItem]> {
     ]);
     static CALC: Hint = Hint::new(&[Id(shortcuts::CALC_EVALUATE, "Evaluate"), SWITCH, BACK]);
     static SHELL: Hint = Hint::new(&[Key("Enter", "Run"), SWITCH, BACK]);
+    static CLIP: Hint = Hint::new(&[
+        Key("Enter", "Paste"),
+        Id(shortcuts::PICK, "Mark"),
+        Key("Ctrl+1–9", "Mark newest"),
+        BACK,
+    ]);
     match id {
+        clip::ID => &CLIP,
         speed::ID => &SPEED,
         sys::ID => &SYS,
         note::ID => &NOTE,
@@ -109,6 +117,7 @@ pub struct Commands {
     pub(super) sys: sys::Sys,
     pub(super) speed: speed::Panel,
     pub(super) note: note::Pad,
+    pub(super) clip: clip::Panel,
 }
 
 impl Commands {
@@ -123,6 +132,7 @@ impl Commands {
             sys: sys::Sys::default(),
             speed: speed::Panel::new(cx),
             note: note::Pad::new(cx),
+            clip: clip::Panel::new(cx),
         }
     }
 
@@ -136,6 +146,10 @@ impl Commands {
 
     pub fn note_active(&self) -> bool {
         self.entry().id == note::ID
+    }
+
+    fn clip_active(&self) -> bool {
+        self.entry().id == clip::ID
     }
 
     pub fn has_search_input(&self) -> bool {
@@ -178,9 +192,14 @@ impl Commands {
             cx.notify();
             return;
         }
-        self.last_regular = self.active;
         self.input
             .update(cx, |input, cx| input.set_text(prefill, cx));
+        if self.clip_active() {
+            self.clip.enter(self.typed(cx), cx);
+            cx.notify();
+            return;
+        }
+        self.last_regular = self.active;
         self.enter_panel(cx);
     }
 
@@ -188,6 +207,7 @@ impl Commands {
     /// while letting a running speed test finish in the background.
     pub fn exit(&mut self, cx: &mut Context<Launcher>) -> bool {
         self.speed.leave();
+        self.clip.leave();
         !self.note_active() || self.note.leave(cx)
     }
 
@@ -220,12 +240,18 @@ impl Commands {
         cx.notify();
     }
 
-    /// Refresh the calculator preview as the expression changes.
+    /// Refresh what follows the box: the calculator preview, the clip list.
     pub fn input_changed(&mut self, cx: &mut Context<Launcher>) {
         if self.entry().id == calc::ID {
             let typed = self.typed(cx);
             self.calc.preview(&typed);
             cx.notify();
+        } else if self.clip_active() {
+            let typed = self.typed(cx);
+            // Entering set the box and loaded for it already.
+            if typed != self.clip.query() {
+                self.clip.load(typed, cx);
+            }
         }
     }
 
@@ -238,6 +264,9 @@ impl Commands {
     pub fn handle_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Launcher>) -> KeyOutcome {
         if self.note_active() {
             return self.note.key(ks, cx);
+        }
+        if self.clip_active() {
+            return self.clip.key(ks, cx);
         }
         let ctrl = ks.modifiers.control;
         let shift = ks.modifiers.shift;
@@ -283,6 +312,9 @@ impl Commands {
     pub fn render(&self, th: &Theme, cx: &mut Context<Launcher>) -> Div {
         if self.note_active() {
             return note::panel(self, th, cx);
+        }
+        if self.clip_active() {
+            return clip::panel(self, th, cx);
         }
         let speed_running = self.speed.is_running(cx);
         let hover_fill = theme::veil(th.selection_fill, th.selection_fill.alpha * 0.55);
@@ -604,7 +636,7 @@ mod tests {
     #[test]
     fn the_panel_ids_are_in_the_catalog() {
         assert_eq!(COMMAND_ENTRIES[REGULAR_COMMANDS.len()].id, note::ID);
-        for id in [shell::ID, calc::ID, sys::ID, speed::ID, note::ID] {
+        for id in [shell::ID, calc::ID, sys::ID, speed::ID, note::ID, clip::ID] {
             assert!(Commands::index_of(id).is_some(), "{id}");
         }
     }

@@ -159,6 +159,10 @@ bar_script=\n\
 # glide. false shows every change instantly.\n\
 animations_enabled=true\n\
 \n\
+# Clipboard history (:clip). true keeps copied text and images on this PC,\n\
+# unencrypted, for 30 days. Clips that an app marks private are never kept.\n\
+clipboard_history_enabled=false\n\
+\n\
 # UI theme: unset takes the built-in default. Pick one in Settings.\n\
 # ui_theme=\n";
 
@@ -209,6 +213,13 @@ fn show_values<T>(pick: impl FnOnce(&ShowValues) -> T) -> T {
 /// and after Talaria's own writes.
 pub fn invalidate_cache() {
     *SHOW_VALUES.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    crate::clipboard_history::apply_config();
+}
+
+/// A true/false key as the file has it now, or `None` when it is not set.
+pub fn flag(key: &str) -> Option<bool> {
+    let contents = std::fs::read_to_string(config_file_path()).unwrap_or_default();
+    last_value(&contents, key).map(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// The value of the last uncommented `key=value` line for `key`, trimmed.

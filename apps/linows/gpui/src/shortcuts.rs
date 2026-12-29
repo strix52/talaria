@@ -71,6 +71,7 @@ pub const NEW_INSTANCE: &str = "main.newInstance";
 pub const WEB_SEARCH: &str = "main.webSearch";
 pub const APPS_FOCUS: &str = "apps.focus";
 pub const COMMAND_MODE: &str = "main.commandMode";
+pub const CLIPBOARD: &str = "main.clipboard";
 pub const SETTINGS: &str = "view.settings";
 pub const RELOAD_CONFIG: &str = "view.reloadConfig";
 pub const HIDE_APP: &str = "main.hideApp";
@@ -216,6 +217,7 @@ fn build() -> Vec<Group> {
                 ),
                 Entry::new(WEB_SEARCH, "Ctrl+Enter", "Search query on the web"),
                 Entry::new(COMMAND_MODE, "Ctrl+/", "Enter command mode"),
+                Entry::new(CLIPBOARD, "Ctrl+Shift+V", "Open clipboard history"),
                 Entry::new(
                     "main.commandJump",
                     ":cmd",
@@ -305,6 +307,45 @@ fn build() -> Vec<Group> {
                     "Open the speed test result in your browser",
                 ),
                 Entry::new(CALC_EVALUATE, "Enter", "Copy the result inside :calc"),
+            ],
+        },
+        Group {
+            title: "Clipboard history",
+            topic: Topic::Command,
+            entries: vec![
+                Entry::new(
+                    "clip.paste",
+                    "Enter",
+                    "Paste the selected clip, or all marked clips in the order you copied them; images go as files",
+                ),
+                Entry::new(
+                    "clip.pastePictures",
+                    "Ctrl+Shift+I",
+                    "Paste images as pictures, one after another, for apps that take no files",
+                ),
+                Entry::new("clip.mark", "Ctrl+P", "Mark or unmark the selected clip"),
+                Entry::new(
+                    "clip.markRun",
+                    "Shift+Up / Shift+Down",
+                    "Mark a run of clips",
+                ),
+                Entry::new(
+                    "clip.markImages",
+                    "Ctrl+1..9",
+                    "Mark that many of the newest images",
+                ),
+                Entry::new("clip.copy", "Ctrl+C", "Copy without pasting"),
+                Entry::new(
+                    "clip.delete",
+                    "Ctrl+Delete",
+                    "Delete the selected or marked clips",
+                ),
+                Entry::new(
+                    "clip.clear",
+                    "Ctrl+Shift+Delete",
+                    "Delete the whole history",
+                ),
+                Entry::new("clip.pause", "Ctrl+S", "Pause or resume keeping new copies"),
             ],
         },
     ]
