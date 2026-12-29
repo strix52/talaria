@@ -153,9 +153,7 @@ const TRASH_LABEL: &str = "Trash";
 const TRASH_PIN_IDS: [&str; 2] = ["quickfolder:trash", "quickfolder:recycle bin"];
 const APP_EXCLUDE_KEY: &str = "app_exclude_names";
 const FRESH_CONFIG_ASK: &str = "Create a fresh config?";
-/// Low bits of a text shift key hold the row index; the change count sits above.
-const SHIFT_ROW_BITS: usize = 20;
-const ROW_ICON: f32 = 22.0;
+const ROW_ICON: f32 = 20.0;
 /// An emoji fills most of its tile, less its font's bearings.
 const ROW_EMOJI_SCALE: f32 = 0.8;
 const ROW_IMAGES: usize = 64;
@@ -256,11 +254,6 @@ pub struct Launcher {
     pill_rows: u64,
     /// Keys the results entrance each time search starts.
     results_epoch: u64,
-    /// The row the selection last left and a count keying the text shift
-    /// of both rows, so the leaving row slides back as the new one slides
-    /// out, the macOS `titleShift` riding the glide.
-    prev_selected: Option<usize>,
-    shift_epoch: u64,
     last_selected: usize,
     was_home: bool,
     /// Bumped per confirm bar shown, keying its entrance.
@@ -360,8 +353,6 @@ impl Launcher {
             rows_epoch: 1,
             pill_rows: 0,
             results_epoch: 0,
-            prev_selected: None,
-            shift_epoch: 0,
             last_selected: 0,
             was_home: true,
             confirm_seq: 0,
@@ -2284,17 +2275,25 @@ impl Launcher {
 
     fn row(&self, i: usize, row: &Row, th: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.picked() == Some(i);
+        let row_h = th.row_height();
+        let row_pitch = th.row_pitch();
         let context = row.context.clone();
+        // One line: title keeps priority and truncates only after the muted
+        // context has yielded; neither can push the kind label or check out.
         let text = div()
             .flex_1()
-            .flex()
-            .flex_col()
             .min_w_0()
-            // Regular, as all of Talaria's text: the brighter colour sets the
-            // title apart from its muted context line.
-            .child(div().truncate().child(row.title.clone()))
-            .when(!context.is_empty(), |col| {
-                col.child(row_note(context, selected, th).truncate())
+            .flex()
+            .items_center()
+            .gap(px(theme::ROW_NOTE_GAP))
+            .child(div().min_w_0().truncate().child(row.title.clone()))
+            .when(!context.is_empty(), |line| {
+                line.child(
+                    row_note(context, selected, th)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate(),
+                )
             });
         let picture = rowicon::picture(
             &row.icon,
@@ -2303,7 +2302,7 @@ impl Launcher {
                 size: ROW_ICON,
                 radius: th.chip_radius() / 1.5,
                 crop: true,
-                glyph_size: theme::SEARCH_ICON + 2.0,
+                glyph_size: theme::SEARCH_ICON,
                 text_size: ROW_ICON * ROW_EMOJI_SCALE,
                 color: th.accent,
             },
@@ -2311,89 +2310,36 @@ impl Launcher {
             &self.icons,
             cx,
         );
-        let picture = self.glide(
-            "icon",
-            i,
-            selected,
-            icon_chip(picture, row.declared(), th),
-            -motion::ICON_SHIFT,
-        );
-        let last = i + 1 == self.rows.len();
         let row_face = div()
             .id(("row", i))
             .w_full()
-            .h(px(theme::ROW_HEIGHT))
+            .h(px(row_h))
             .px(px(theme::ROW_PADDING_X))
             .flex()
             .items_center()
-            .gap(px(theme::SEARCH_GAP))
+            .gap(px(theme::ROW_GAP))
             .rounded(px(th.control_radius()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_menu();
                 this.selected = i;
                 this.open_selected(cx);
             }))
-            .child(picture)
-            .child(self.glide("shift", i, selected, text, motion::TITLE_SHIFT))
+            .child(icon_chip(picture, row.declared(), th))
+            .child(text)
             .when(!row.kind_label.is_empty(), |el| {
-                el.child(row_note(row.kind_label.clone(), selected, th))
-            })
-            .when(self.picked.contains(row), |el| el.child(picked::check(th)));
-        // The row sits over its gap, with the hairline in the gap: hidden
-        // under the selection and after the last row, by presence rather
-        // than height, so selection never reflows the list.
-        div()
-            .w_full()
-            .h(px(theme::ROW_PITCH))
-            .relative()
-            .child(row_face)
-            .when(!selected && !last, |el| {
                 el.child(
-                    div()
-                        .absolute()
-                        .left(px(theme::ROW_INSET))
-                        .right(px(theme::ROW_INSET))
-                        .bottom(px(theme::ROW_SPACING / 2.0))
-                        .h(px(theme::ROW_DIVIDER_H))
-                        .bg(th.row_divider()),
+                    row_note(row.kind_label.clone(), selected, th)
+                        .flex_shrink_0()
+                        .whitespace_nowrap(),
                 )
             })
-            .into_any_element()
-    }
-
-    /// A part of the row held `shift` pixels aside while selected, the
-    /// text to the right and a picture icon to the left: an offset, not
-    /// padding, so nothing reflows. It slides out on the glide as the row
-    /// takes the selection and back as the selection leaves.
-    fn glide(
-        &self,
-        name: &'static str,
-        i: usize,
-        selected: bool,
-        el: Div,
-        shift: f32,
-    ) -> AnyElement {
-        let leaving = self.prev_selected == Some(i);
-        if !selected && !leaving {
-            return el.into_any_element();
-        }
-        // One integer carries the row and the change count: gpui keys an
-        // element on a name and one number.
-        let key = (self.shift_epoch as usize) << SHIFT_ROW_BITS | i;
-        el.relative()
-            .with_animation(
-                (name, key),
-                Animation::new(motion::dur(motion::GLIDE_MS)),
-                move |el, t| {
-                    let t = motion::curve(t);
-                    let x = if selected {
-                        motion::rise(shift, -shift, t)
-                    } else {
-                        motion::rise(0.0, shift, t)
-                    };
-                    el.left(px(x))
-                },
-            )
+            .when(self.picked.contains(row), |el| el.child(picked::check(th)));
+        // The row sits over its bottom gap so every uniform_list item has
+        // height `row_pitch`, matching the selection pill and scroll maths.
+        div()
+            .w_full()
+            .h(px(row_pitch))
+            .child(row_face)
             .into_any_element()
     }
 
@@ -2739,16 +2685,15 @@ impl Launcher {
     /// when the selection moves and jumps when the rows are new, and the
     /// paint reads the list's scroll offset so it stays on its row.
     fn selection_pill(&mut self, th: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let row_h = th.row_height();
+        let row_pitch = th.row_pitch();
         let transition =
             Transition::new(self.pill.clone(), motion::transition(motion::GLIDE_MS, cx))
                 .with_easing(motion::curve);
-        let goal = self.selected as f32 * theme::ROW_PITCH;
+        let goal = self.selected as f32 * row_pitch;
         let fresh = self.pill_rows != self.rows_epoch;
         let moved = self.selected != self.last_selected;
         if moved {
-            // New rows land without a slide, so no row is leaving.
-            self.prev_selected = (!fresh).then_some(self.last_selected);
-            self.shift_epoch += 1;
             self.last_selected = self.selected;
         }
         let handle = self.scroll.0.borrow().base_handle.clone();
@@ -2781,14 +2726,7 @@ impl Launcher {
                 if follow.get() {
                     let view_h = f32::from(bounds.size.height);
                     let scrolled = -f32::from(handle.offset().y);
-                    let needed = if top < scrolled {
-                        top
-                    } else if top + theme::ROW_PITCH > scrolled + view_h {
-                        top + theme::ROW_PITCH - view_h
-                    } else {
-                        scrolled
-                    }
-                    .max(0.0);
+                    let needed = scroll_offset_for_pill(top, row_pitch, scrolled, view_h);
                     if needed != scrolled {
                         handle.set_offset(point(px(0.0), px(-needed)));
                     }
@@ -2803,14 +2741,14 @@ impl Launcher {
                 let y = (f32::from(bounds.origin.y + offset) + top).round();
                 let mut quad = PaintQuad::new(Bounds::new(
                     point(bounds.origin.x, px(y)),
-                    size(bounds.size.width, px(theme::ROW_HEIGHT)),
+                    size(bounds.size.width, px(row_h)),
                 ))
                 .background(colour);
                 quad.corner_radii = gpui::Corners::all(px(radius));
                 window.paint_quad(quad);
                 // The accent bar at the leading edge, as Windows 11 marks a
                 // selected list item: the pill alone is a faint wash.
-                let bar_y = y + (theme::ROW_HEIGHT - theme::SELECTION_BAR_H) / 2.0;
+                let bar_y = y + (row_h - theme::SELECTION_BAR_H) / 2.0;
                 let mut quad = PaintQuad::new(Bounds::new(
                     point(bounds.origin.x, px(bar_y)),
                     size(px(theme::SELECTION_BAR_W), px(theme::SELECTION_BAR_H)),
@@ -3067,11 +3005,18 @@ fn row_note(text: impl Into<SharedString>, selected: bool, th: &Theme) -> Div {
     muted_text(text, th).when(selected, |el| el.text_color(th.text_secondary))
 }
 
-/// The glyph a row wears until its picture lands, in the accent like the
-/// webview's kind glyphs.
-/// A picture icon at its size, zooming in and back when its row lands
-/// selected. The picture resizes inside its fixed chip, so no text moves;
-/// a glyph scales through its svg transformation instead.
+/// Keep the gliding selection pill's full pitch inside the list viewport.
+fn scroll_offset_for_pill(top: f32, row_pitch: f32, scrolled: f32, view_h: f32) -> f32 {
+    if top < scrolled {
+        top
+    } else if top + row_pitch > scrolled + view_h {
+        top + row_pitch - view_h
+    } else {
+        scrolled
+    }
+    .max(0.0)
+}
+
 /// The icon's box. A row the user declared gets a tinted tile with a ring
 /// around its icon, as the webview and macOS mark the user's own entries
 /// apart from what Talaria found.
@@ -3216,5 +3161,33 @@ mod tests {
             &level[1],
             HintItem::Action { label, .. } if label.as_ref() == "Back"
         ));
+    }
+
+    #[test]
+    fn scroll_offset_for_pill_keeps_selected_pitch_in_view() {
+        let pitch = theme::ROW_PITCH;
+        let view_h = pitch * 8.0;
+
+        // Already inside the viewport: stay put.
+        assert_eq!(scroll_offset_for_pill(pitch * 3.0, pitch, 0.0, view_h), 0.0);
+        // Below the viewport: scroll just enough to fit the full pitch.
+        assert_eq!(
+            scroll_offset_for_pill(pitch * 9.0, pitch, 0.0, view_h),
+            pitch * 2.0
+        );
+        // Above the viewport: scroll up to the pill's top.
+        assert_eq!(
+            scroll_offset_for_pill(pitch * 2.0, pitch, pitch * 5.0, view_h),
+            pitch * 2.0
+        );
+        // Never scrolls above zero.
+        assert_eq!(scroll_offset_for_pill(-4.0, pitch, 10.0, view_h), 0.0);
+
+        // Scales cleanly when a larger font increases row pitch.
+        let large_pitch = 54.0;
+        assert_eq!(
+            scroll_offset_for_pill(large_pitch * 6.0, large_pitch, 0.0, 300.0),
+            large_pitch * 7.0 - 300.0
+        );
     }
 }
